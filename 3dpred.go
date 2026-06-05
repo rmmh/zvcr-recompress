@@ -4,9 +4,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 )
 
+var ResidualPowerExponent = 1.55
 const (
 	MODE_DC = iota
 	MODE_WEST
@@ -52,6 +54,37 @@ func init() {
 			}
 		}
 	}
+}
+
+// GetParametricResidualFreqs returns a normalized power-law frequency table.
+func GetParametricResidualFreqs(K int, p float64) []uint32 {
+	freqs := make([]uint32, K)
+	if K == 0 {
+		return freqs
+	}
+	if K == 1 {
+		freqs[0] = ANS_M
+		return freqs
+	}
+
+	sum := 0.0
+	for i := 0; i < K; i++ {
+		sum += 1.0 / math.Pow(float64(i+1), p)
+	}
+
+	actualSum := uint32(0)
+	for i := 0; i < K; i++ {
+		w := 1.0 / math.Pow(float64(i+1), p)
+		val := uint32((w / sum) * float64(ANS_M-uint32(K)))
+		freqs[i] = val + 1
+		actualSum += freqs[i]
+	}
+
+	diff := int32(ANS_M) - int32(actualSum)
+	if diff > 0 {
+		freqs[0] += uint32(diff)
+	}
+	return freqs
 }
 
 type BitWriter struct {
@@ -617,7 +650,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		isMatchFreqs[ctx] = NormalizeCounts(isMatchCounts[ctx])
 		isMatchCum[ctx] = BuildCumFreqs(isMatchFreqs[ctx])
 	}
-	residualFreqs := NormalizeCounts(residualCounts)
+	residualFreqs := GetParametricResidualFreqs(K, ResidualPowerExponent)
 	residualCum := BuildCumFreqs(residualFreqs)
 
 	enc := NewRANSEncoder()
@@ -654,9 +687,6 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	bw := &BitWriter{}
 	for ctx := 0; ctx < 4; ctx++ {
 		writeVarFreq(bw, isMatchFreqs[ctx][0])
-	}
-	for _, f := range residualFreqs {
-		writeVarFreq(bw, f)
 	}
 	dcBits := getBitsPerIndex(K)
 	for sb := 0; sb < 8; sb++ {
@@ -745,10 +775,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 		isMatchCum[ctx] = BuildCumFreqs(isMatchFreqs[ctx])
 	}
 
-	residualFreqs := make([]uint32, K)
-	for i := 0; i < K; i++ {
-		residualFreqs[i] = readVarFreq(br)
-	}
+	residualFreqs := GetParametricResidualFreqs(K, ResidualPowerExponent)
 	residualCum := BuildCumFreqs(residualFreqs)
 
 	type subBlockHeader struct {

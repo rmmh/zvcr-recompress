@@ -412,6 +412,7 @@ func runTranscode(files []string, pred3d bool, verify bool, debug map[string]boo
 
 	if isDebug("pred3d") {
 		fmt.Printf("\n--- 3D Prediction Statistics ---\n")
+		fmt.Printf("  - Residual Power Exponent: %.2f\n", ResidualPowerExponent)
 		totalModes := 0
 		for i := 0; i < NUM_MODES; i++ {
 			totalModes += pred3dModeCounts[i]
@@ -433,7 +434,9 @@ func runTranscode(files []string, pred3d bool, verify bool, debug map[string]boo
 			matchPct = float64(pred3dVoxelMatch) * 100.0 / float64(totalVoxels)
 		}
 		fmt.Printf("  - Matches: %d / %d (%.2f%%)\n", pred3dVoxelMatch, totalVoxels, matchPct)
-		fmt.Printf("  - Mismatches (residuals): %d (%.2f%%)\n\n", pred3dVoxelMismatch, 100.0-matchPct)
+		fmt.Printf("  - Mismatches (residuals): %d (%.2f%%)\n", pred3dVoxelMismatch, 100.0-matchPct)
+
+		fmt.Printf("\n")
 	}
 }
 
