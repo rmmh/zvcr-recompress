@@ -87,6 +87,37 @@ func GetParametricResidualFreqs(K int, p float64) []uint32 {
 	return freqs
 }
 
+// GetDCFreqs returns a highly skewed probability distribution for mapped DC values.
+func GetDCFreqs(K int) []uint32 {
+	freqs := make([]uint32, K)
+	if K == 0 {
+		return freqs
+	}
+	if K == 1 {
+		freqs[0] = ANS_M
+		return freqs
+	}
+	// Give symbol 0 a high probability: 87.5% of ANS_M (3584)
+	freqs[0] = 3584
+	remaining := ANS_M - freqs[0]
+
+	numOthers := K - 1
+	if remaining < uint32(numOthers) {
+		for i := 1; i < K; i++ {
+			freqs[i] = 1
+		}
+		freqs[0] = ANS_M - uint32(numOthers)
+	} else {
+		base := remaining / uint32(numOthers)
+		rem := remaining % uint32(numOthers)
+		for i := 1; i < K; i++ {
+			freqs[i] = base
+		}
+		freqs[0] += rem
+	}
+	return freqs
+}
+
 type BitWriter struct {
 	buf    []byte
 	bitVal uint64
@@ -467,6 +498,8 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	}
 	subBlocks := make([]subBlockHeader, 8)
 	subBlockIdxs := make([][]int, 8)
+	var predDCVals [8]uint16
+	lastDC := uint16(0)
 	for sb := 0; sb < 8; sb++ {
 		subBlockIdxs[sb] = getSubBlockIndices(sb)
 		dcVal := findBestDC(blocks, subBlockIdxs[sb], dcCounts)
@@ -609,6 +642,11 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 
 		subBlocks[sb] = subBlockHeader{mode: bestMode, dcVal: dcVal}
 		pred3dModeCounts[bestMode]++
+
+		predDCVals[sb] = lastDC
+		if bestMode == MODE_DC {
+			lastDC = predValToLocal[dcVal]
+		}
 	}
 
 	n0 := make([]uint32, 24)
@@ -698,17 +736,27 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		}
 	}
 
+	// Encode DC values for sub-blocks that use MODE_DC in reverse order: sb = 7 down to 0
+	if K > 1 {
+		dcFreqs := GetDCFreqs(K)
+		dcCum := BuildCumFreqs(dcFreqs)
+		for sb := 7; sb >= 0; sb-- {
+			sbH := subBlocks[sb]
+			if sbH.mode == MODE_DC {
+				localDC := predValToLocal[sbH.dcVal]
+				predDC := predDCVals[sb]
+				mappedDC := (localDC - predDC + uint16(K)) % uint16(K)
+				enc.EncodeSymbol(dcCum[mappedDC], dcFreqs[mappedDC])
+			}
+		}
+	}
+
 	ansBytes := enc.Flush()
 
 	bw := &BitWriter{}
-	dcBits := getBitsPerIndex(K)
 	for sb := 0; sb < 8; sb++ {
 		sbH := subBlocks[sb]
 		writeMode(bw, sbH.mode)
-		if sbH.mode == MODE_DC {
-			localDC := predValToLocal[sbH.dcVal]
-			bw.WriteBits(uint64(localDC), dcBits)
-		}
 	}
 	headerBytes := bw.Flush()
 
@@ -795,22 +843,41 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 		dcVal uint16
 	}
 	subBlocks := make([]subBlockHeader, 8)
-	dcBits := getBitsPerIndex(K)
 	for sb := 0; sb < 8; sb++ {
 		mode := readMode(br)
-		var dcVal uint16
-		if mode == MODE_DC {
-			localDC := uint16(br.ReadBits(dcBits))
-			if int(localDC) < K {
-				dcVal = palette[localDC]
-			}
-		}
-		subBlocks[sb] = subBlockHeader{mode: mode, dcVal: dcVal}
+		subBlocks[sb] = subBlockHeader{mode: mode}
 	}
 
 	dec, err := NewRANSDecoder(ansBytes)
 	if err != nil {
 		return nil, err
+	}
+
+	dcFreqs := GetDCFreqs(K)
+	dcCum := BuildCumFreqs(dcFreqs)
+	lastDC := uint16(0)
+
+	for sb := 0; sb < 8; sb++ {
+		if subBlocks[sb].mode == MODE_DC {
+			var localDC uint16
+			if K > 1 {
+				resSlot := dec.GetCurrentFreq()
+				var mappedDC uint16
+				for sym := 0; sym < K; sym++ {
+					if resSlot >= dcCum[sym] && resSlot < dcCum[sym+1] {
+						mappedDC = uint16(sym)
+						dec.Advance(dcCum[sym], dcFreqs[sym])
+						break
+					}
+				}
+				predDC := lastDC
+				localDC = (mappedDC + predDC) % uint16(K)
+			} else {
+				localDC = 0
+			}
+			subBlocks[sb].dcVal = palette[localDC]
+			lastDC = localDC
+		}
 	}
 
 	localReconstructed := make([]uint16, length)
