@@ -29,7 +29,6 @@ func main() {
 	dumpFlag := flag.Bool("dump", false, "dump decoded file info and block statistics")
 	transcodeFlag := flag.Bool("transcode", false, "decode and re-encode/recompress, printing stats")
 	pred3DFlag := flag.Bool("pred3d", false, "use 3D-prediction and ANS format version 9")
-	region3DFlag := flag.Bool("region3d", false, "use region-level 3D prediction and ANS format version 10")
 	verifyFlag := flag.Bool("verify", false, "verify roundtrip correctness")
 	zstdLevelFlag := flag.Int("zstd-level", 19, "zstd compression level (1-22)")
 	cpuprofile := flag.String("cpuprofile", "", "write cpu profile to file")
@@ -66,18 +65,6 @@ func main() {
 	if (*dumpFlag && *transcodeFlag) || (!*dumpFlag && !*transcodeFlag) {
 		fmt.Fprintln(os.Stderr, "Error: exactly one of -dump or -transcode must be specified")
 		flag.Usage()
-		os.Exit(1)
-	}
-
-	mutuallyExclusiveCount := 0
-	if *pred3DFlag {
-		mutuallyExclusiveCount++
-	}
-	if *region3DFlag {
-		mutuallyExclusiveCount++
-	}
-	if mutuallyExclusiveCount > 1 {
-		fmt.Fprintln(os.Stderr, "Error: at most one of -pred3d or -region3d may be specified")
 		os.Exit(1)
 	}
 
@@ -139,9 +126,9 @@ func main() {
 	}
 
 	if *dumpFlag {
-		runDump(selectedFiles, *pred3DFlag, *region3DFlag, debugMap)
+		runDump(selectedFiles, *pred3DFlag, debugMap)
 	} else if *transcodeFlag {
-		runTranscode(selectedFiles, *pred3DFlag, *region3DFlag, *verifyFlag, debugMap, zstdLevel)
+		runTranscode(selectedFiles, *pred3DFlag, *verifyFlag, debugMap, zstdLevel)
 	}
 }
 
@@ -166,7 +153,7 @@ func getWantedFiles(files []string, percent float64, seed int64) []string {
 	return result
 }
 
-func runDump(files []string, pred3d bool, region3d bool, debug map[string]bool) {
+func runDump(files []string, pred3d bool, debug map[string]bool) {
 	for _, file := range files {
 		fmt.Printf("==================================================\n")
 		fmt.Printf("File: %s\n", file)
@@ -293,7 +280,7 @@ func runDump(files []string, pred3d bool, region3d bool, debug map[string]bool) 
 	}
 }
 
-func runTranscode(files []string, pred3d bool, region3d bool, verify bool, debug map[string]bool, zstdLevel zstd.EncoderLevel) {
+func runTranscode(files []string, pred3d bool, verify bool, debug map[string]bool, zstdLevel zstd.EncoderLevel) {
 	pred3dModeCounts = [NUM_MODES]int{}
 	pred3dVoxelMatch = 0
 	pred3dVoxelMismatch = 0
@@ -332,8 +319,6 @@ func runTranscode(files []string, pred3d bool, region3d bool, verify bool, debug
 
 		if pred3d {
 			zvRegion.Version = 9
-		} else if region3d {
-			zvRegion.Version = 10
 		}
 
 		newDecompressed, err := EncodeZVRegion(zvRegion)
@@ -343,7 +328,7 @@ func runTranscode(files []string, pred3d bool, region3d bool, verify bool, debug
 		}
 
 		// Verify decompression roundtrip for the selected files
-		if pred3d || region3d {
+		if pred3d {
 			if verify {
 				zvRegionRec, err := DecodeZVRegion(newDecompressed)
 				if err != nil {

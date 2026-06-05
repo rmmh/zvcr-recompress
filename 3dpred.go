@@ -8,17 +8,17 @@ import (
 )
 
 const (
-	MODE_DC             = 0
-	MODE_WEST           = 1
-	MODE_NORTH          = 2
-	MODE_DOWN           = 3
-	MODE_MAJORITY       = 4
-	MODE_HORIZ_PLANAR   = 5
-	MODE_HORIZ_MAJORITY = 6
-	MODE_VERT_X_PLANAR  = 7
-	MODE_VERT_Z_PLANAR  = 8
+	MODE_DC = iota
+	MODE_WEST
+	MODE_NORTH
+	MODE_DOWN
+	MODE_MAJORITY
+	MODE_HORIZ_PLANAR
+	MODE_HORIZ_MAJORITY
+	MODE_VERT_X_PLANAR
+	MODE_VERT_Z_PLANAR
 
-	NUM_MODES = 9
+	NUM_MODES
 )
 
 var (
@@ -204,150 +204,6 @@ func getSubBlockIndices(sbIdx int) []int {
 	return indices
 }
 
-// isCausal checks if the neighbor voxel at (nx, ny, nz) is reconstructed before the current voxel at (x, y, z).
-func isCausal(nx, ny, nz, x, y, z int) bool {
-	if nx < 0 || nx >= 16 || ny < 0 || ny >= 16 || nz < 0 || nz >= 16 {
-		return false
-	}
-	sb := ((y >> 3) << 2) | ((z >> 3) << 1) | (x >> 3)
-	nsb := ((ny >> 3) << 2) | ((nz >> 3) << 1) | (nx >> 3)
-	if nsb != sb {
-		return nsb < sb
-	}
-	if ny != y {
-		return ny < y
-	}
-	if nz != z {
-		return nz < z
-	}
-	return nx < x
-}
-
-// getNeighbor returns the voxel value at (x+dx, y+dy, z+dz) if it is causal, falling back to 0.
-func getNeighbor(x, y, z, dx, dy, dz int, reconstructed []uint16) uint16 {
-	nx := x + dx
-	ny := y + dy
-	nz := z + dz
-	if isCausal(nx, ny, nz, x, y, z) {
-		return reconstructed[ny*256+nz*16+nx]
-	}
-	return 0
-}
-
-// PredictVoxel calculates the predicted local index for the voxel at (x, y, z).
-func PredictVoxel(x, y, z int, mode int, dcVal uint16, reconstructed []uint16) uint16 {
-	var w, n, d, nw, dw, dn uint16
-
-	if x > 0 {
-		w = reconstructed[y*256+z*16+(x-1)]
-	}
-	if z > 0 {
-		n = reconstructed[y*256+(z-1)*16+x]
-	}
-	if y > 0 {
-		d = reconstructed[(y-1)*256+z*16+x]
-	}
-	if x > 0 && z > 0 {
-		nw = reconstructed[y*256+(z-1)*16+(x-1)]
-	}
-	if x > 0 && y > 0 {
-		dw = reconstructed[(y-1)*256+z*16+(x-1)]
-	}
-	if y > 0 && z > 0 {
-		dn = reconstructed[(y-1)*256+(z-1)*16+x]
-	}
-
-	switch mode {
-	case MODE_DC:
-		return dcVal
-	case MODE_WEST:
-		return w
-	case MODE_NORTH:
-		return n
-	case MODE_DOWN:
-		return d
-	case MODE_MAJORITY:
-		if w == n || w == d {
-			return w
-		}
-		if n == d {
-			return n
-		}
-		return d
-	case MODE_HORIZ_PLANAR:
-		if w == nw {
-			return n
-		}
-		if n == nw {
-			return w
-		}
-		return w
-	case MODE_HORIZ_MAJORITY:
-		if w == n || w == nw {
-			return w
-		}
-		if n == nw {
-			return n
-		}
-		return nw
-	case MODE_VERT_X_PLANAR:
-		if w == dw {
-			return d
-		}
-		if d == dw {
-			return w
-		}
-		return w
-	case MODE_VERT_Z_PLANAR:
-		if n == dn {
-			return d
-		}
-		if d == dn {
-			return n
-		}
-		return n
-	}
-	return 0
-}
-
-// GetVoxelContext determines the 1-of-4 elevation-relative depth contexts based on W, N, D neighbors.
-func GetVoxelContext(x, y, z int, reconstructedLocal []uint16, palette []uint16) int {
-	var wIsSolid, nIsSolid, dIsSolid int
-	// West
-	if x > 0 {
-		wIdx := reconstructedLocal[y*256+z*16+(x-1)]
-		if int(wIdx) < len(palette) && palette[wIdx] != 0 {
-			wIsSolid = 1
-		}
-	}
-	// North
-	if z > 0 {
-		nIdx := reconstructedLocal[y*256+(z-1)*16+x]
-		if int(nIdx) < len(palette) && palette[nIdx] != 0 {
-			nIsSolid = 1
-		}
-	}
-	// Down
-	if y > 0 {
-		dIdx := reconstructedLocal[(y-1)*256+z*16+x]
-		if int(dIdx) < len(palette) && palette[dIdx] != 0 {
-			dIsSolid = 1
-		}
-	}
-
-	if dIsSolid == 0 {
-		if wIsSolid == 0 && nIsSolid == 0 {
-			return 0 // Open Air
-		}
-		return 1 // Air near wall
-	} else {
-		if wIsSolid == 0 || nIsSolid == 0 {
-			return 2 // Surface/Slope
-		}
-		return 3 // Solid interior
-	}
-}
-
 // Map actual residual index [0, K-1] to mapped index [0, K-2] by skipping pred.
 func mapResidual(actual, pred uint16) uint16 {
 	if actual < pred {
@@ -385,24 +241,6 @@ func findBestDC(localIndices []uint16, subBlockIndices []int, dcCounts []int) ui
 	return bestVal
 }
 
-
-// evaluateMode runs a prediction mode on the sub-block and returns the number of matches.
-func evaluateMode(mode int, dcVal uint16, subBlockIndices []int, localIndices []uint16) int {
-	matches := 0
-	for _, idx := range subBlockIndices {
-		y := idx / 256
-		z := (idx % 256) / 16
-		x := idx % 16
-
-		actual := localIndices[idx]
-		pred := PredictVoxel(x, y, z, mode, dcVal, localIndices)
-		if actual == pred {
-			matches++
-		}
-	}
-	return matches
-}
-
 // packBytesToUint64 packs a byte slice into a uint64 slice.
 func packBytesToUint64(b []byte) []uint64 {
 	n := (len(b) + 7) / 8
@@ -422,304 +260,6 @@ func unpackBytesFromUint64(pd []uint64, byteLen int) []byte {
 	return res
 }
 
-// EncodeSection3DPred encodes a 16x16x16 block section using 3D spatial prediction and ANS.
-func EncodeSection3DPred(blocks []uint16, zr *ZVRegion, dcCounts []int) Snapshot {
-	// 1. Collect unique block types (local palette)
-	var unique []uint16
-	seen := make(map[uint16]bool)
-	for _, v := range blocks {
-		if !seen[v] {
-			seen[v] = true
-			unique = append(unique, v)
-		}
-	}
-	counts := make(map[uint16]int)
-	for _, v := range blocks {
-		counts[v]++
-	}
-	sort.Slice(unique, func(i, j int) bool {
-		if counts[unique[i]] != counts[unique[j]] {
-			return counts[unique[i]] > counts[unique[j]]
-		}
-		return unique[i] < unique[j]
-	})
-
-	palIdx := findOrCreatePalette(zr, unique)
-	K := len(unique)
-
-	// Map blocks to local indices
-	valToLocal := make(map[uint16]uint16)
-	for i, v := range unique {
-		valToLocal[v] = uint16(i)
-	}
-	localIndices := make([]uint16, len(blocks))
-	for i, v := range blocks {
-		localIndices[i] = valToLocal[v]
-	}
-
-	// 2. Sub-block mode decisions
-	type subBlockHeader struct {
-		mode  int
-		dcVal uint16
-	}
-	subBlocks := make([]subBlockHeader, 8)
-	subBlockIdxs := make([][]int, 8)
-	for sb := 0; sb < 8; sb++ {
-		subBlockIdxs[sb] = getSubBlockIndices(sb)
-		dcVal := findBestDC(localIndices, subBlockIdxs[sb], dcCounts)
-
-		bestMode := 0
-		bestMatches := -1
-		for mode := 0; mode < NUM_MODES; mode++ {
-			matches := evaluateMode(mode, dcVal, subBlockIdxs[sb], localIndices)
-			if matches > bestMatches {
-				bestMatches = matches
-				bestMode = mode
-			}
-		}
-		subBlocks[sb] = subBlockHeader{mode: bestMode, dcVal: dcVal}
-		pred3dModeCounts[bestMode]++
-	}
-
-	// 3. Count frequencies for ANS coding (partitioned by causal voxel context)
-	isMatchCounts := make([][]uint32, 4)
-	for i := range isMatchCounts {
-		isMatchCounts[i] = make([]uint32, 2)
-	}
-	// Residual counts alphabet is of size K-1 since we exclude the predicted block
-	residualCounts := make([]uint32, K-1)
-
-	for sb := 0; sb < 8; sb++ {
-		sbH := subBlocks[sb]
-		for _, idx := range subBlockIdxs[sb] {
-			y := idx / 256
-			z := (idx % 256) / 16
-			x := idx % 16
-
-			actual := localIndices[idx]
-			pred := PredictVoxel(x, y, z, sbH.mode, sbH.dcVal, localIndices)
-			ctx := GetVoxelContext(x, y, z, localIndices, unique)
-
-			if actual == pred {
-				isMatchCounts[ctx][1]++
-				pred3dVoxelMatch++
-			} else {
-				isMatchCounts[ctx][0]++
-				mapped := mapResidual(actual, pred)
-				residualCounts[mapped]++
-				pred3dVoxelMismatch++
-			}
-		}
-	}
-
-	// Normalize counts to sum to ANS_M (4096)
-	isMatchFreqs := make([][]uint32, 4)
-	isMatchCum := make([][]uint32, 4)
-	for ctx := 0; ctx < 4; ctx++ {
-		isMatchFreqs[ctx] = NormalizeCounts(isMatchCounts[ctx])
-		isMatchCum[ctx] = BuildCumFreqs(isMatchFreqs[ctx])
-	}
-	residualFreqs := NormalizeCounts(residualCounts)
-	residualCum := BuildCumFreqs(residualFreqs)
-
-	// 4. Initialize RANSEncoder
-	enc := NewRANSEncoder()
-
-	// Encode in reverse: from sub-block 7 down to 0
-	for sb := 7; sb >= 0; sb-- {
-		sbH := subBlocks[sb]
-		idxs := subBlockIdxs[sb]
-
-		// Encode voxels in reverse: from idxs[511] down to idxs[0]
-		for i := len(idxs) - 1; i >= 0; i-- {
-			idx := idxs[i]
-			y := idx / 256
-			z := (idx % 256) / 16
-			x := idx % 16
-
-			actual := localIndices[idx]
-			pred := PredictVoxel(x, y, z, sbH.mode, sbH.dcVal, localIndices)
-			ctx := GetVoxelContext(x, y, z, localIndices, unique)
-
-			if actual == pred {
-				enc.EncodeSymbol(isMatchCum[ctx][1], isMatchFreqs[ctx][1])
-			} else {
-				mapped := mapResidual(actual, pred)
-				enc.EncodeSymbol(residualCum[mapped], residualFreqs[mapped])
-				enc.EncodeSymbol(isMatchCum[ctx][0], isMatchFreqs[ctx][0])
-			}
-		}
-	}
-
-	ansBytes := enc.Flush()
-
-	// 5. Serialize section header using BitWriter
-	bw := &BitWriter{}
-	for ctx := 0; ctx < 4; ctx++ {
-		writeVarFreq(bw, isMatchFreqs[ctx][0])
-	}
-	for _, f := range residualFreqs {
-		writeVarFreq(bw, f)
-	}
-	dcBits := getBitsPerIndex(K)
-	for sb := 0; sb < 8; sb++ {
-		sbH := subBlocks[sb]
-		writeMode(bw, sbH.mode)
-		if sbH.mode == MODE_DC {
-			bw.WriteBits(uint64(sbH.dcVal), dcBits)
-		}
-	}
-	headerBytes := bw.Flush()
-
-	headerLen := len(headerBytes)
-	totalLen := 4 + 2 + headerLen + len(ansBytes)
-	serialized := make([]byte, totalLen)
-
-	binary.LittleEndian.PutUint32(serialized[0:4], uint32(totalLen))
-	binary.LittleEndian.PutUint16(serialized[4:6], uint16(headerLen))
-	copy(serialized[6:6+headerLen], headerBytes)
-	copy(serialized[6+headerLen:], ansBytes)
-
-	packedData := packBytesToUint64(serialized)
-	return Snapshot{
-		DataType:     9, // 3dpred datatype
-		PackedLength: uint64(len(packedData)),
-		PackedData:   packedData,
-		PaletteIndex: palIdx,
-	}
-}
-
-// DecodeSection3DPred decodes a 16x16x16 block section using 3D spatial prediction and ANS.
-func DecodeSection3DPred(snap Snapshot, paletteTable []PaletteEntry, length int) ([]uint16, error) {
-	if length != 4096 {
-		return nil, fmt.Errorf("invalid length for 3dpred decoder: %d", length)
-	}
-	if int(snap.PaletteIndex) >= len(paletteTable) {
-		return nil, errors.New("palette index out of bounds")
-	}
-	palette := paletteTable[snap.PaletteIndex].Atoms
-	K := len(palette)
-
-	if len(snap.PackedData) == 0 {
-		return nil, errors.New("empty PackedData for 3dpred")
-	}
-
-	// Read total byte length from the first uint64 of PackedData
-	totalByteLen := int(uint32(snap.PackedData[0] & 0xffffffff))
-	if totalByteLen <= 0 || totalByteLen > len(snap.PackedData)*8 {
-		return nil, fmt.Errorf("invalid total byte length: %d", totalByteLen)
-	}
-
-	serialized := unpackBytesFromUint64(snap.PackedData, totalByteLen)
-
-	if len(serialized) < 6 {
-		return nil, errors.New("malformed 3dpred section header: too short")
-	}
-
-	headerLen := int(binary.LittleEndian.Uint16(serialized[4:6]))
-	if len(serialized) < 6+headerLen {
-		return nil, errors.New("malformed 3dpred section header: header length out of bounds")
-	}
-
-	headerBytes := serialized[6 : 6+headerLen]
-	ansBytes := serialized[6+headerLen:]
-
-	br := &BitReader{buf: headerBytes}
-
-	// Parse header
-	isMatchFreqs := make([][]uint32, 4)
-	isMatchCum := make([][]uint32, 4)
-	for ctx := 0; ctx < 4; ctx++ {
-		f0 := readVarFreq(br)
-		isMatchFreqs[ctx] = []uint32{f0, ANS_M - f0}
-		isMatchCum[ctx] = BuildCumFreqs(isMatchFreqs[ctx])
-	}
-
-	residualFreqs := make([]uint32, K-1)
-	for i := 0; i < K-1; i++ {
-		residualFreqs[i] = readVarFreq(br)
-	}
-	residualCum := BuildCumFreqs(residualFreqs)
-
-	type subBlockHeader struct {
-		mode  int
-		dcVal uint16
-	}
-	subBlocks := make([]subBlockHeader, 8)
-	dcBits := getBitsPerIndex(K)
-	for sb := 0; sb < 8; sb++ {
-		mode := readMode(br)
-		var dcVal uint16
-		if mode == MODE_DC {
-			dcVal = uint16(br.ReadBits(dcBits))
-		}
-		subBlocks[sb] = subBlockHeader{mode: mode, dcVal: dcVal}
-	}
-
-	// Initialize RANSDecoder
-	dec, err := NewRANSDecoder(ansBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	reconstructedLocal := make([]uint16, length)
-
-	// Loop sub-blocks from 0 to 7 to decode and reconstruct
-	for sb := 0; sb < 8; sb++ {
-		sbH := subBlocks[sb]
-		idxs := getSubBlockIndices(sb)
-
-		// Decode voxels in sb from 0 to 511
-		for _, idx := range idxs {
-			y := idx / 256
-			z := (idx % 256) / 16
-			x := idx % 16
-
-			ctx := GetVoxelContext(x, y, z, reconstructedLocal, palette)
-			pred := PredictVoxel(x, y, z, sbH.mode, sbH.dcVal, reconstructedLocal)
-
-			// Decode IsMatch
-			isMatchSlot := dec.GetCurrentFreq()
-			var isMatch uint32
-			if isMatchSlot < isMatchCum[ctx][1] {
-				isMatch = 0
-				dec.Advance(isMatchCum[ctx][0], isMatchFreqs[ctx][0])
-			} else {
-				isMatch = 1
-				dec.Advance(isMatchCum[ctx][1], isMatchFreqs[ctx][1])
-			}
-
-			if isMatch == 1 {
-				reconstructedLocal[idx] = pred
-			} else {
-				// Decode actual value from residual table (alphabet size K-1)
-				resSlot := dec.GetCurrentFreq()
-				var mapped uint16
-				for sym := 0; sym < K-1; sym++ {
-					if resSlot >= residualCum[sym] && resSlot < residualCum[sym+1] {
-						mapped = uint16(sym)
-						dec.Advance(residualCum[sym], residualFreqs[sym])
-						break
-					}
-				}
-				reconstructedLocal[idx] = unmapResidual(mapped, pred)
-			}
-		}
-	}
-
-	// Map local indices back to global palette values/atoms
-	reconstructed := make([]uint16, length)
-	for i, localIdx := range reconstructedLocal {
-		if int(localIdx) < len(palette) {
-			reconstructed[i] = palette[localIdx]
-		} else {
-			reconstructed[i] = 0
-		}
-	}
-
-	return reconstructed, nil
-}
-
 // getVoxelGlobal performs flat boundary checks and reads from the unified reconstructed region array.
 func getVoxelGlobal(rx, ry, rz int, height int, reconstructedRegion []uint16) uint16 {
 	if rx >= 0 && rx < 512 && ry >= 0 && ry < height && rz >= 0 && rz < 512 {
@@ -728,18 +268,140 @@ func getVoxelGlobal(rx, ry, rz int, height int, reconstructedRegion []uint16) ui
 	return 0
 }
 
-// PredictVoxelRegionContext calculates the predicted global block ID for the voxel at (x, y, z) in a section using region context.
-func PredictVoxelRegionContext(cx, cz, secIdx int, x, y, z int, mode int, dcVal uint16, reconstructedRegion []uint16, height int) uint16 {
+// GetVoxelContextRegionContext determines the 1-of-4 context using region context.
+func GetVoxelContextRegionContext(cx, cz, secIdx int, x, y, z int, reconstructedRegion []uint16, height int) int {
 	rx := cx*16 + x
 	ry := secIdx*16 + y
 	rz := cz*16 + z
 
-	w := getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
-	n := getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
-	d := getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
-	nw := getVoxelGlobal(rx-1, ry, rz-1, height, reconstructedRegion)
-	dw := getVoxelGlobal(rx-1, ry-1, rz, height, reconstructedRegion)
-	dn := getVoxelGlobal(rx, ry-1, rz-1, height, reconstructedRegion)
+	var wIsSolid, nIsSolid, dIsSolid int
+	if getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion) != 0 {
+		wIsSolid = 1
+	}
+	if getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion) != 0 {
+		nIsSolid = 1
+	}
+	if getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion) != 0 {
+		dIsSolid = 1
+	}
+
+	if dIsSolid == 0 {
+		if wIsSolid == 0 && nIsSolid == 0 {
+			return 0 // Open Air
+		}
+		return 1 // Air near wall
+	} else {
+		if wIsSolid == 0 || nIsSolid == 0 {
+			return 2 // Surface/Slope
+		}
+		return 3 // Solid interior
+	}
+}
+
+// PredictVoxelRegionContextLocal calculates prediction using local section memory when neighbors are within the chunk.
+func PredictVoxelRegionContextLocal(cx, cz, secIdx int, x, y, z int, idx int, mode int, dcVal uint16, reconstructedRegion []uint16, height int, localReconstructed []uint16) uint16 {
+	if x > 0 && z > 0 && y > 0 {
+		w := localReconstructed[idx-1]
+		n := localReconstructed[idx-16]
+		d := localReconstructed[idx-256]
+		nw := localReconstructed[idx-17]
+		dw := localReconstructed[idx-257]
+		dn := localReconstructed[idx-272]
+
+		switch mode {
+		case MODE_DC:
+			return dcVal
+		case MODE_WEST:
+			return w
+		case MODE_NORTH:
+			return n
+		case MODE_DOWN:
+			return d
+		case MODE_MAJORITY:
+			if w == n || w == d {
+				return w
+			}
+			if n == d {
+				return n
+			}
+			return d
+		case MODE_HORIZ_PLANAR:
+			if w == nw {
+				return n
+			}
+			if n == nw {
+				return w
+			}
+			return w
+		case MODE_HORIZ_MAJORITY:
+			if w == n || w == nw {
+				return w
+			}
+			if n == nw {
+				return n
+			}
+			return nw
+		case MODE_VERT_X_PLANAR:
+			if w == dw {
+				return d
+			}
+			if d == dw {
+				return w
+			}
+			return w
+		case MODE_VERT_Z_PLANAR:
+			if n == dn {
+				return d
+			}
+			if d == dn {
+				return n
+			}
+			return n
+		}
+		return 0
+	}
+
+	var w, n, d, nw, dw, dn uint16
+
+	rx := cx*16 + x
+	ry := secIdx*16 + y
+	rz := cz*16 + z
+
+	if x > 0 {
+		w = localReconstructed[idx-1]
+	} else {
+		w = getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
+	}
+
+	if z > 0 {
+		n = localReconstructed[idx-16]
+	} else {
+		n = getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
+	}
+
+	if y > 0 {
+		d = localReconstructed[idx-256]
+	} else {
+		d = getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
+	}
+
+	if x > 0 && z > 0 {
+		nw = localReconstructed[idx-17]
+	} else {
+		nw = getVoxelGlobal(rx-1, ry, rz-1, height, reconstructedRegion)
+	}
+
+	if x > 0 && y > 0 {
+		dw = localReconstructed[idx-257]
+	} else {
+		dw = getVoxelGlobal(rx-1, ry-1, rz, height, reconstructedRegion)
+	}
+
+	if y > 0 && z > 0 {
+		dn = localReconstructed[idx-272]
+	} else {
+		dn = getVoxelGlobal(rx, ry-1, rz-1, height, reconstructedRegion)
+	}
 
 	switch mode {
 	case MODE_DC:
@@ -794,21 +456,67 @@ func PredictVoxelRegionContext(cx, cz, secIdx int, x, y, z int, mode int, dcVal 
 	return 0
 }
 
-// GetVoxelContextRegionContext determines the 1-of-4 context using region context.
-func GetVoxelContextRegionContext(cx, cz, secIdx int, x, y, z int, reconstructedRegion []uint16, height int) int {
+// GetVoxelContextRegionContextLocal determines contexts using local section memory when neighbors are within the chunk.
+func GetVoxelContextRegionContextLocal(cx, cz, secIdx int, x, y, z int, idx int, reconstructedRegion []uint16, height int, localReconstructed []uint16) int {
+	if x > 0 && z > 0 && y > 0 {
+		var wIsSolid, nIsSolid, dIsSolid int
+		if localReconstructed[idx-1] != 0 {
+			wIsSolid = 1
+		}
+		if localReconstructed[idx-16] != 0 {
+			nIsSolid = 1
+		}
+		if localReconstructed[idx-256] != 0 {
+			dIsSolid = 1
+		}
+
+		if dIsSolid == 0 {
+			if wIsSolid == 0 && nIsSolid == 0 {
+				return 0 // Open Air
+			}
+			return 1 // Air near wall
+		} else {
+			if wIsSolid == 0 || nIsSolid == 0 {
+				return 2 // Surface/Slope
+			}
+			return 3 // Solid interior
+		}
+	}
+
 	rx := cx*16 + x
 	ry := secIdx*16 + y
 	rz := cz*16 + z
 
 	var wIsSolid, nIsSolid, dIsSolid int
-	if getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion) != 0 {
-		wIsSolid = 1
+
+	if x > 0 {
+		if localReconstructed[idx-1] != 0 {
+			wIsSolid = 1
+		}
+	} else {
+		if getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion) != 0 {
+			wIsSolid = 1
+		}
 	}
-	if getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion) != 0 {
-		nIsSolid = 1
+
+	if z > 0 {
+		if localReconstructed[idx-16] != 0 {
+			nIsSolid = 1
+		}
+	} else {
+		if getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion) != 0 {
+			nIsSolid = 1
+		}
 	}
-	if getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion) != 0 {
-		dIsSolid = 1
+
+	if y > 0 {
+		if localReconstructed[idx-256] != 0 {
+			dIsSolid = 1
+		}
+	} else {
+		if getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion) != 0 {
+			dIsSolid = 1
+		}
 	}
 
 	if dIsSolid == 0 {
@@ -1182,7 +890,10 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 	}
 
 	localReconstructed := make([]uint16, length)
-	valToLocal := make(map[uint16]uint16)
+	var valToLocal [65536]uint16
+	for i := range valToLocal {
+		valToLocal[i] = uint16(K)
+	}
 	for i, v := range palette {
 		valToLocal[v] = uint16(i)
 	}
@@ -1196,8 +907,8 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			z := (idx % 256) / 16
 			x := idx % 16
 
-			ctx := GetVoxelContextRegionContext(cx, cz, secIdx, x, y, z, reconstructedRegion, height)
-			pred := PredictVoxelRegionContext(cx, cz, secIdx, x, y, z, sbH.mode, sbH.dcVal, reconstructedRegion, height)
+			ctx := GetVoxelContextRegionContextLocal(cx, cz, secIdx, x, y, z, idx, reconstructedRegion, height, localReconstructed)
+			pred := PredictVoxelRegionContextLocal(cx, cz, secIdx, x, y, z, idx, sbH.mode, sbH.dcVal, reconstructedRegion, height, localReconstructed)
 
 			isMatchSlot := dec.GetCurrentFreq()
 			var isMatch uint32
@@ -1222,12 +933,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 						break
 					}
 				}
-				var localPred uint16
-				if lp, ok := valToLocal[pred]; ok {
-					localPred = lp
-				} else {
-					localPred = uint16(K)
-				}
+				localPred := valToLocal[pred]
 				localActual := unmapResidual(mapped, localPred)
 				if int(localActual) < K {
 					val = palette[localActual]

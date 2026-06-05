@@ -66,7 +66,6 @@ func getDecompressedNames(protocolVersion uint16) ([]string, error) {
 	return lines, nil
 }
 
-
 type reader struct {
 	data []byte
 	off  int
@@ -286,30 +285,6 @@ func ReadZVCR(filePath string, wanted []int) ([]ChunkDatum, error) {
 				}
 				return res, nil
 			}
-			if dataType == 9 {
-				packedLength := r.readUint64()
-				packedData := make([]uint64, packedLength)
-				for k := 0; k < int(packedLength); k++ {
-					packedData[k] = r.readUint64()
-				}
-				paletteIndex := r.readUint32()
-
-				snap := Snapshot{
-					DataType:     9,
-					PackedLength: packedLength,
-					PackedData:   packedData,
-					PaletteIndex: paletteIndex,
-				}
-
-				tempPalTable := make([]PaletteEntry, len(paletteTable))
-				for i, atoms := range paletteTable {
-					tempPalTable[i] = PaletteEntry{
-						Length: uint16(len(atoms)),
-						Atoms:  atoms,
-					}
-				}
-				return DecodeSection3DPred(snap, tempPalTable, snapshotLength)
-			}
 		}
 
 		packedLength := r.readUint64()
@@ -363,12 +338,6 @@ func ReadZVCR(filePath string, wanted []int) ([]ChunkDatum, error) {
 		r.skip(4) // palette index
 	}
 
-	var reconstructedRegion []uint16
-	if version == 10 {
-		height := sectionCount * 16
-		reconstructedRegion = make([]uint16, 512*height*512)
-	}
-
 	// 6. Region container segments
 	for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
 		hasSegment := r.readByte()
@@ -390,126 +359,24 @@ func ReadZVCR(filePath string, wanted []int) ([]ChunkDatum, error) {
 		}
 
 		// Block sections
-		if version != 10 {
-			for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
-				deltaLength := r.readUint64()
-				var unpackedBlocks []uint16
-				var err error
+		for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
+			deltaLength := r.readUint64()
+			var unpackedBlocks []uint16
+			var err error
 
-				for dIdx := 0; dIdx < int(deltaLength); dIdx++ {
-					if isWanted && dIdx == 0 {
-						unpackedBlocks, err = unpackSnapshot(4096)
-						if err != nil {
-							return cdata, err
-						}
-					} else {
-						skipSnapshot()
+			for dIdx := 0; dIdx < int(deltaLength); dIdx++ {
+				if isWanted && dIdx == 0 {
+					unpackedBlocks, err = unpackSnapshot(4096)
+					if err != nil {
+						return cdata, err
 					}
-				}
-
-				if isWanted && len(unpackedBlocks) == 4096 {
-					nblocks[sectionIdx] = unpackedBlocks
+				} else {
+					skipSnapshot()
 				}
 			}
-		} else { // version == 10
-			for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
-				deltaLength := r.readUint64()
-				var unpackedBlocks []uint16
-				var err error
 
-				for dIdx := 0; dIdx < int(deltaLength); dIdx++ {
-					if dIdx == 0 {
-						ts := r.readUint64()
-						dataType := r.readByte()
-						var singleValue uint16
-						var packedLength uint64
-						var packedData []uint64
-						var paletteIndex uint32
-
-						if dataType == 0 {
-							singleValue = r.readUint16()
-							unpackedBlocks = make([]uint16, 4096)
-							for k := range unpackedBlocks {
-								unpackedBlocks[k] = singleValue
-							}
-						} else if dataType == 10 {
-							packedLength = r.readUint64()
-							packedData = make([]uint64, packedLength)
-							for k := 0; k < int(packedLength); k++ {
-								packedData[k] = r.readUint64()
-							}
-							paletteIndex = r.readUint32()
-
-							snap := Snapshot{
-								Timestamp:    ts,
-								DataType:     10,
-								PackedLength: packedLength,
-								PackedData:   packedData,
-								PaletteIndex: paletteIndex,
-							}
-
-							tempPalTable := make([]PaletteEntry, len(paletteTable))
-							for i, entry := range paletteTable {
-								tempPalTable[i] = PaletteEntry{
-									Length: uint16(len(entry)),
-									Atoms:  entry,
-								}
-							}
-							height := sectionCount * 16
-							unpackedBlocks, err = DecodeSection3DPredRegion(snap, tempPalTable, 4096, cx, cz, sectionIdx, reconstructedRegion, height)
-							if err != nil {
-								return cdata, err
-							}
-						} else {
-							packedLength = r.readUint64()
-							packedData = make([]uint64, packedLength)
-							for k := 0; k < int(packedLength); k++ {
-								packedData[k] = r.readUint64()
-							}
-							paletteIndex = r.readUint32()
-
-							snap := Snapshot{
-								Timestamp:    ts,
-								DataType:     dataType,
-								PackedLength: packedLength,
-								PackedData:   packedData,
-								PaletteIndex: paletteIndex,
-							}
-
-							tempPalTable := make([]PaletteEntry, len(paletteTable))
-							for i, entry := range paletteTable {
-								tempPalTable[i] = PaletteEntry{
-									Length: uint16(len(entry)),
-									Atoms:  entry,
-								}
-							}
-							unpackedBlocks, err = UnpackSnapshot(snap, tempPalTable, version, 4096)
-							if err != nil {
-								return cdata, err
-							}
-						}
-					} else {
-						skipSnapshot()
-					}
-				}
-
-				if len(unpackedBlocks) == 4096 {
-					if isWanted {
-						nblocks[sectionIdx] = unpackedBlocks
-					}
-					// Always copy to reconstructedRegion cache
-					for y := 0; y < 16; y++ {
-						for z := 0; z < 16; z++ {
-							for x := 0; x < 16; x++ {
-								val := unpackedBlocks[y*256+z*16+x]
-								rx := cx*16 + x
-								ry := sectionIdx*16 + y
-								rz := cz*16 + z
-								reconstructedRegion[ry*262144+rz*512+rx] = val
-							}
-						}
-					}
-				}
+			if isWanted && len(unpackedBlocks) == 4096 {
+				nblocks[sectionIdx] = unpackedBlocks
 			}
 		}
 
@@ -627,12 +494,12 @@ type PaletteEntry struct {
 }
 
 type ZVRegion struct {
-	Version                  uint8
-	LoadedVersion            uint8       // Original version loaded from file
-	DimensionType            uint8
-	ProtocolVersion          uint16      // only if version >= 3
-	PaletteTable             []PaletteEntry
-	Segments                 [1024]Segment
+	Version         uint8
+	LoadedVersion   uint8 // Original version loaded from file
+	DimensionType   uint8
+	ProtocolVersion uint16 // only if version >= 3
+	PaletteTable    []PaletteEntry
+	Segments        [1024]Segment
 }
 
 func DecodeZVRegion(data []byte) (*ZVRegion, error) {
@@ -885,7 +752,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 	var allOriginalBlocks [1024][][]uint16
 	var allDeltaSections [1024][][]Snapshot
 
-	if zr.Version == 9 || zr.Version == 10 {
+	if zr.Version == 9 {
 		var err error
 		allOriginalBlocks, err = UnpackZVRegionBlocks(zr)
 		if err != nil {
@@ -897,41 +764,25 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 			zr.PaletteTable = originalPaletteTable
 		}()
 
-		if zr.Version == 9 {
-			for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
-				seg := zr.Segments[segmentIndex]
-				if seg.HasSegment == 0 {
-					continue
-				}
-				originalChunk := allOriginalBlocks[segmentIndex]
-				deltaSections := make([][]Snapshot, sectionCount)
-				for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
-					origSec := originalChunk[sectionIdx]
-					deltaSections[sectionIdx] = []Snapshot{PackSnapshot(origSec, zr)}
-				}
-				allDeltaSections[segmentIndex] = deltaSections
-			}
-		} else { // zr.Version == 10
-			height := sectionCount * 16
-			reconstructedRegion := make([]uint16, 512*height*512)
-			dcCounts := make([]int, 65536)
+		height := sectionCount * 16
+		reconstructedRegion := make([]uint16, 512*height*512)
+		dcCounts := make([]int, 65536)
 
-			for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
-				seg := zr.Segments[segmentIndex]
-				if seg.HasSegment == 0 {
-					continue
-				}
-				cx := segmentIndex / 32
-				cz := segmentIndex % 32
-				originalChunk := allOriginalBlocks[segmentIndex]
-				deltaSections := make([][]Snapshot, sectionCount)
-				for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
-					origSec := originalChunk[sectionIdx]
-					snap := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts)
-					deltaSections[sectionIdx] = []Snapshot{snap}
-				}
-				allDeltaSections[segmentIndex] = deltaSections
+		for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
+			seg := zr.Segments[segmentIndex]
+			if seg.HasSegment == 0 {
+				continue
 			}
+			cx := segmentIndex / 32
+			cz := segmentIndex % 32
+			originalChunk := allOriginalBlocks[segmentIndex]
+			deltaSections := make([][]Snapshot, sectionCount)
+			for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
+				origSec := originalChunk[sectionIdx]
+				snap := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts)
+				deltaSections[sectionIdx] = []Snapshot{snap}
+			}
+			allDeltaSections[segmentIndex] = deltaSections
 		}
 	}
 
@@ -994,7 +845,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 
 		// Block sections
 		sectionsToEncode := seg.BlockSections
-		if zr.Version == 9 || zr.Version == 10 {
+		if zr.Version == 9 {
 			sectionsToEncode = allDeltaSections[segmentIndex]
 		}
 
@@ -1072,10 +923,6 @@ func UnpackSnapshot(snap Snapshot, paletteTable []PaletteEntry, version uint8, l
 		return res, nil
 	}
 
-	if snap.DataType == 9 {
-		return DecodeSection3DPred(snap, paletteTable, length)
-	}
-
 	if snap.PaletteIndex == 0xffffffff {
 		return unpack(snap.PackedData, 16, length, nil, true), nil
 	}
@@ -1111,11 +958,7 @@ func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version ui
 		return res, nil
 	}
 
-	if snap.DataType == 10 {
-		return DecodeSection3DPredRegion(snap, paletteTable, length, cx, cz, secIdx, reconstructedRegion, height)
-	}
-
-	return UnpackSnapshot(snap, paletteTable, version, length)
+	return DecodeSection3DPredRegion(snap, paletteTable, length, cx, cz, secIdx, reconstructedRegion, height)
 }
 
 func pack(unpacked []uint16, bits int, palette []uint16, direct bool) []uint64 {
@@ -1212,10 +1055,6 @@ func PackSnapshot(blocks []uint16, zr *ZVRegion) Snapshot {
 		}
 	}
 
-	if zr.Version == 9 {
-		return EncodeSection3DPred(blocks, zr, make([]int, 65536))
-	}
-
 	// Collect unique values
 	var unique []uint16
 	seen := make(map[uint16]bool)
@@ -1269,11 +1108,11 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 	}
 
 	unpackVersion := zr.Version
-	if (unpackVersion == 7 || unpackVersion == 8 || unpackVersion == 9 || unpackVersion == 10) && zr.LoadedVersion != 0 {
+	if (unpackVersion == 7 || unpackVersion == 8 || unpackVersion == 9) && zr.LoadedVersion != 0 {
 		unpackVersion = zr.LoadedVersion
 	}
 
-	if unpackVersion == 10 || zr.LoadedVersion == 10 {
+	if unpackVersion == 9 || zr.LoadedVersion == 9 {
 		height := sectionCount * 16
 		reconstructedRegion := make([]uint16, 512*height*512)
 
@@ -1295,15 +1134,17 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 				}
 				allBlocks[segmentIdx][secIdx] = unpacked
 
-				// Copy to reconstructed cache
-				for y := 0; y < 16; y++ {
-					for z := 0; z < 16; z++ {
-						for x := 0; x < 16; x++ {
-							val := unpacked[y*256+z*16+x]
-							rx := cx*16 + x
-							ry := secIdx*16 + y
-							rz := cz*16 + z
-							reconstructedRegion[ry*262144+rz*512+rx] = val
+				// Copy to reconstructed cache if not already done by DecodeSection3DPredRegion
+				if snap.DataType != 10 {
+					for y := 0; y < 16; y++ {
+						for z := 0; z < 16; z++ {
+							for x := 0; x < 16; x++ {
+								val := unpacked[y*256+z*16+x]
+								rx := cx*16 + x
+								ry := secIdx*16 + y
+								rz := cz*16 + z
+								reconstructedRegion[ry*262144+rz*512+rx] = val
+							}
 						}
 					}
 				}

@@ -63,63 +63,11 @@ func TestANSBasic(t *testing.T) {
 	}
 }
 
-func Test3DPredRoundtrip(t *testing.T) {
-	// Create a mock 16x16x16 section (4096 blocks) with some structure
-	blocks := make([]uint16, 4096)
-	r := rand.New(rand.NewSource(1234))
-	for y := 0; y < 16; y++ {
-		for z := 0; z < 16; z++ {
-			for x := 0; x < 16; x++ {
-				idx := y*256 + z*16 + x
-				if y < 4 {
-					blocks[idx] = 1 // stone
-				} else if y < 8 {
-					blocks[idx] = 2 // dirt
-				} else {
-					// Some random noise
-					if r.Float64() < 0.1 {
-						blocks[idx] = 3 // grass
-					} else {
-						blocks[idx] = 0 // air
-					}
-				}
-			}
-		}
-	}
-
-	zr := &ZVRegion{
-		Version: 9,
-	}
-
-	// Encode
-	snap := EncodeSection3DPred(blocks, zr, make([]int, 65536))
-
-	// Decode
-	decoded, err := DecodeSection3DPred(snap, zr.PaletteTable, 4096)
-	if err != nil {
-		t.Fatalf("DecodeSection3DPred failed: %v", err)
-	}
-
-	// Check mismatches
-	mismatches := 0
-	for i := 0; i < 4096; i++ {
-		if blocks[i] != decoded[i] {
-			mismatches++
-			if mismatches < 10 {
-				t.Errorf("mismatch at %d: expected %d, got %d", i, blocks[i], decoded[i])
-			}
-		}
-	}
-	if mismatches > 0 {
-		t.Fatalf("Total mismatches: %d", mismatches)
-	}
-}
-
 func TestRegion3DPredRoundtrip(t *testing.T) {
 	// Create a mock region blocks array of size 512 x 16 x 512 (4.19 million blocks)
 	height := 16
 	blocks := make([]uint16, 512*height*512)
-	
+
 	// Create some patterns (e.g. layers, slopes, noise)
 	r := rand.New(rand.NewSource(9876))
 	for y := 0; y < height; y++ {
@@ -204,6 +152,139 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func BenchmarkRegion3DPred(b *testing.B) {
+
+	height := 16
+	blocks := make([]uint16, 512*height*512)
+	r := rand.New(rand.NewSource(9876))
+	for y := 0; y < height; y++ {
+		for z := 0; z < 512; z++ {
+			for x := 0; x < 512; x++ {
+				idx := y*262144 + z*512 + x
+				if y < 4 {
+					blocks[idx] = 1
+				} else if y < 8 {
+					if (x+z)/8%2 == 0 {
+						blocks[idx] = 2
+					} else {
+						blocks[idx] = 3
+					}
+				} else {
+					if r.Float64() < 0.05 {
+						blocks[idx] = 4
+					} else {
+						blocks[idx] = 0
+					}
+				}
+			}
+		}
+	}
+
+	zr := &ZVRegion{
+		Version: 10,
+	}
+
+	reconstructedRegion := make([]uint16, 512*height*512)
+	dcCounts := make([]int, 65536)
+
+	sections := make([][]uint16, 1024)
+	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+		cx := segmentIdx / 32
+		cz := segmentIdx % 32
+		secBlocks := make([]uint16, 4096)
+		for y := 0; y < 16; y++ {
+			for z := 0; z < 16; z++ {
+				for x := 0; x < 16; x++ {
+					rx := cx*16 + x
+					ry := y
+					rz := cz*16 + z
+					secBlocks[y*256+z*16+x] = blocks[ry*262144+rz*512+rx]
+				}
+			}
+		}
+		sections[segmentIdx] = secBlocks
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range reconstructedRegion {
+			reconstructedRegion[j] = 0
+		}
+		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+			cx := segmentIdx / 32
+			cz := segmentIdx % 32
+			_ = EncodeSection3DPredRegion(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, height, dcCounts)
+		}
+	}
+}
+
+func BenchmarkRegion3DDecode(b *testing.B) {
+	height := 16
+	blocks := make([]uint16, 512*height*512)
+	r := rand.New(rand.NewSource(9876))
+	for y := 0; y < height; y++ {
+		for z := 0; z < 512; z++ {
+			for x := 0; x < 512; x++ {
+				idx := y*262144 + z*512 + x
+				if y < 4 {
+					blocks[idx] = 1
+				} else if y < 8 {
+					if (x+z)/8%2 == 0 {
+						blocks[idx] = 2
+					} else {
+						blocks[idx] = 3
+					}
+				} else {
+					if r.Float64() < 0.05 {
+						blocks[idx] = 4
+					} else {
+						blocks[idx] = 0
+					}
+				}
+			}
+		}
+	}
+
+	zr := &ZVRegion{
+		Version: 10,
+	}
+
+	reconstructedRegion := make([]uint16, 512*height*512)
+	dcCounts := make([]int, 65536)
+
+	snapshots := make([]Snapshot, 1024)
+	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+		cx := segmentIdx / 32
+		cz := segmentIdx % 32
+		secBlocks := make([]uint16, 4096)
+		for y := 0; y < 16; y++ {
+			for z := 0; z < 16; z++ {
+				for x := 0; x < 16; x++ {
+					rx := cx*16 + x
+					ry := y
+					rz := cz*16 + z
+					secBlocks[y*256+z*16+x] = blocks[ry*262144+rz*512+rx]
+				}
+			}
+		}
+		snapshots[segmentIdx] = EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts)
+	}
+
+	decodedRegion := make([]uint16, 512*height*512)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range decodedRegion {
+			decodedRegion[j] = 0
+		}
+		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+			cx := segmentIdx / 32
+			cz := segmentIdx % 32
+			_, _ = DecodeSection3DPredRegion(snapshots[segmentIdx], zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height)
 		}
 	}
 }
