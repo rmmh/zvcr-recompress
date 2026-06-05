@@ -347,116 +347,6 @@ func PredictVoxelPrecalculated(mode int, dcVal uint16, idx int, wArray, nArray, 
 	return predictMode(mode, dcVal, wArray[idx], nArray[idx], dArray[idx], nwArray[idx], dwArray[idx], dnArray[idx])
 }
 
-func evaluateModeRegionContext(mode int, dcVal uint16, subBlockIndices []int, blocks []uint16, wArray, nArray, dArray, nwArray, dwArray, dnArray *[4096]uint16) int {
-	matches := 0
-	switch mode {
-	case MODE_DC:
-		for _, idx := range subBlockIndices {
-			if blocks[idx] == dcVal {
-				matches++
-			}
-		}
-	case MODE_WEST:
-		for _, idx := range subBlockIndices {
-			if blocks[idx] == wArray[idx] {
-				matches++
-			}
-		}
-	case MODE_NORTH:
-		for _, idx := range subBlockIndices {
-			if blocks[idx] == nArray[idx] {
-				matches++
-			}
-		}
-	case MODE_DOWN:
-		for _, idx := range subBlockIndices {
-			if blocks[idx] == dArray[idx] {
-				matches++
-			}
-		}
-	case MODE_MAJORITY:
-		for _, idx := range subBlockIndices {
-			w := wArray[idx]
-			n := nArray[idx]
-			d := dArray[idx]
-			var pred uint16
-			if w == n || w == d {
-				pred = w
-			} else if n == d {
-				pred = n
-			} else {
-				pred = d
-			}
-			if blocks[idx] == pred {
-				matches++
-			}
-		}
-	case MODE_HORIZ_PLANAR:
-		for _, idx := range subBlockIndices {
-			w := wArray[idx]
-			n := nArray[idx]
-			nw := nwArray[idx]
-			var pred uint16
-			if w == nw {
-				pred = n
-			} else {
-				pred = w
-			}
-			if blocks[idx] == pred {
-				matches++
-			}
-		}
-	case MODE_HORIZ_MAJORITY:
-		for _, idx := range subBlockIndices {
-			w := wArray[idx]
-			n := nArray[idx]
-			nw := nwArray[idx]
-			var pred uint16
-			if w == n || w == nw {
-				pred = w
-			} else if n == nw {
-				pred = n
-			} else {
-				pred = nw
-			}
-			if blocks[idx] == pred {
-				matches++
-			}
-		}
-	case MODE_VERT_X_PLANAR:
-		for _, idx := range subBlockIndices {
-			w := wArray[idx]
-			d := dArray[idx]
-			dw := dwArray[idx]
-			var pred uint16
-			if w == dw {
-				pred = d
-			} else {
-				pred = w
-			}
-			if blocks[idx] == pred {
-				matches++
-			}
-		}
-	case MODE_VERT_Z_PLANAR:
-		for _, idx := range subBlockIndices {
-			n := nArray[idx]
-			d := dArray[idx]
-			dn := dnArray[idx]
-			var pred uint16
-			if n == dn {
-				pred = d
-			} else {
-				pred = n
-			}
-			if blocks[idx] == pred {
-				matches++
-			}
-		}
-	}
-	return matches
-}
-
 // EncodeSection3DPredRegion encodes a section with region-level causal checks.
 func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, dcCounts []int) Snapshot {
 	var predSeen [65536]bool
@@ -549,15 +439,142 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		subBlockIdxs[sb] = getSubBlockIndices(sb)
 		dcVal := findBestDC(blocks, subBlockIdxs[sb], dcCounts)
 
-		bestMode := 0
+		var bestMode int
 		bestMatches := -1
-		for mode := 0; mode < NUM_MODES; mode++ {
-			matches := evaluateModeRegionContext(mode, dcVal, subBlockIdxs[sb], blocks, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
-			if matches > bestMatches {
-				bestMatches = matches
-				bestMode = mode
+
+		// Evaluate all 9 modes in parallel using two uint64 registers
+		var c0, c1 uint64
+		for _, idx := range subBlockIdxs[sb] {
+			target := blocks[idx]
+			w := wArray[idx]
+			n := nArray[idx]
+			d := dArray[idx]
+			nw := nwArray[idx]
+			dw := dwArray[idx]
+			dn := dnArray[idx]
+
+			if target == dcVal {
+				c0++
+			}
+			if target == w {
+				c0 += 1 << 12
+			}
+			if target == n {
+				c0 += 1 << 24
+			}
+			if target == d {
+				c0 += 1 << 36
+			}
+			// MODE_MAJORITY
+			var predMajority uint16
+			if w == n || w == d {
+				predMajority = w
+			} else if n == d {
+				predMajority = n
+			} else {
+				predMajority = d
+			}
+			if target == predMajority {
+				c0 += 1 << 48
+			}
+
+			// MODE_HORIZ_PLANAR
+			var predHorizPlanar uint16
+			if w == nw {
+				predHorizPlanar = n
+			} else {
+				predHorizPlanar = w
+			}
+			if target == predHorizPlanar {
+				c1++
+			}
+
+			// MODE_HORIZ_MAJORITY
+			var predHorizMajority uint16
+			if w == n || w == nw {
+				predHorizMajority = w
+			} else if n == nw {
+				predHorizMajority = n
+			} else {
+				predHorizMajority = nw
+			}
+			if target == predHorizMajority {
+				c1 += 1 << 12
+			}
+
+			// MODE_VERT_X_PLANAR
+			var predVertXPlanar uint16
+			if w == dw {
+				predVertXPlanar = d
+			} else {
+				predVertXPlanar = w
+			}
+			if target == predVertXPlanar {
+				c1 += 1 << 24
+			}
+
+			// MODE_VERT_Z_PLANAR
+			var predVertZPlanar uint16
+			if n == dn {
+				predVertZPlanar = d
+			} else {
+				predVertZPlanar = n
+			}
+			if target == predVertZPlanar {
+				c1 += 1 << 36
 			}
 		}
+
+		// Extract matches for each mode
+		matchesDC := int(c0 & 0xfff)
+		matchesWest := int((c0 >> 12) & 0xfff)
+		matchesNorth := int((c0 >> 24) & 0xfff)
+		matchesDown := int((c0 >> 36) & 0xfff)
+		matchesMajority := int((c0 >> 48) & 0xfff)
+
+		matchesHorizPlanar := int(c1 & 0xfff)
+		matchesHorizMajority := int((c1 >> 12) & 0xfff)
+		matchesVertXPlanar := int((c1 >> 24) & 0xfff)
+		matchesVertZPlanar := int((c1 >> 36) & 0xfff)
+
+		// Select the best mode, preserving ties in favor of smaller mode index
+		if matchesDC > bestMatches {
+			bestMatches = matchesDC
+			bestMode = MODE_DC
+		}
+		if matchesWest > bestMatches {
+			bestMatches = matchesWest
+			bestMode = MODE_WEST
+		}
+		if matchesNorth > bestMatches {
+			bestMatches = matchesNorth
+			bestMode = MODE_NORTH
+		}
+		if matchesDown > bestMatches {
+			bestMatches = matchesDown
+			bestMode = MODE_DOWN
+		}
+		if matchesMajority > bestMatches {
+			bestMatches = matchesMajority
+			bestMode = MODE_MAJORITY
+		}
+		if matchesHorizPlanar > bestMatches {
+			bestMatches = matchesHorizPlanar
+			bestMode = MODE_HORIZ_PLANAR
+		}
+		if matchesHorizMajority > bestMatches {
+			bestMatches = matchesHorizMajority
+			bestMode = MODE_HORIZ_MAJORITY
+		}
+		if matchesVertXPlanar > bestMatches {
+			bestMatches = matchesVertXPlanar
+			bestMode = MODE_VERT_X_PLANAR
+		}
+		if matchesVertZPlanar > bestMatches {
+			bestMatches = matchesVertZPlanar
+			bestMode = MODE_VERT_Z_PLANAR
+		}
+
 		subBlocks[sb] = subBlockHeader{mode: bestMode, dcVal: dcVal}
 		pred3dModeCounts[bestMode]++
 	}
