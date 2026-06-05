@@ -308,18 +308,27 @@ func getVoxelGlobal(rx, ry, rz int, height int, reconstructedRegion []uint16) ui
 	return 0
 }
 
-func classifyContext(wIsSolid, nIsSolid, dIsSolid int) int {
-	if dIsSolid == 0 {
-		if wIsSolid == 0 && nIsSolid == 0 {
-			return 0 // Open Air
-		}
-		return 1 // Air near wall
+func classifyContextAdaptive(w, n, d uint16) int {
+	var agreement int
+	if w == n && n == d {
+		agreement = 2
+	} else if w == n || w == d || n == d {
+		agreement = 1
 	} else {
-		if wIsSolid == 0 || nIsSolid == 0 {
-			return 2 // Surface/Slope
-		}
-		return 3 // Solid interior
+		agreement = 0
 	}
+	var wIsSolid, nIsSolid, dIsSolid int
+	if w != 0 {
+		wIsSolid = 1
+	}
+	if n != 0 {
+		nIsSolid = 1
+	}
+	if d != 0 {
+		dIsSolid = 1
+	}
+	solidCtx := (wIsSolid << 2) | (nIsSolid << 1) | dIsSolid
+	return agreement*8 + solidCtx
 }
 
 func predictMode(mode int, dcVal uint16, w, n, d, nw, dw, dn uint16) uint16 {
@@ -447,17 +456,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 				dwArray[idx] = getVoxelGlobal(rx-1, ry-1, rz, height, reconstructedRegion)
 				dnArray[idx] = getVoxelGlobal(rx, ry-1, rz-1, height, reconstructedRegion)
 
-				var wIsSolid, nIsSolid, dIsSolid int
-				if wVal != 0 {
-					wIsSolid = 1
-				}
-				if nVal != 0 {
-					nIsSolid = 1
-				}
-				if dVal != 0 {
-					dIsSolid = 1
-				}
-				ctxArray[idx] = classifyContext(wIsSolid, nIsSolid, dIsSolid)
+				ctxArray[idx] = classifyContextAdaptive(wVal, nVal, dVal)
 			}
 		}
 	}
@@ -612,10 +611,15 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		pred3dModeCounts[bestMode]++
 	}
 
-	isMatchCounts := make([][]uint32, 4)
-	for i := range isMatchCounts {
-		isMatchCounts[i] = make([]uint32, 2)
+	n0 := make([]uint32, 24)
+	n1 := make([]uint32, 24)
+	for i := range n0 {
+		n0[i] = 1
+		n1[i] = 16
 	}
+
+	var voxelF0 [4096]uint32
+	voxelCount := 0
 	residualCounts := make([]uint32, K)
 
 	for sb := 0; sb < 8; sb++ {
@@ -625,11 +629,20 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
 			ctx := ctxArray[idx]
 
+			f0 := (n0[ctx] * ANS_M) / (n0[ctx] + n1[ctx])
+			if f0 < 1 {
+				f0 = 1
+			} else if f0 > ANS_M-1 {
+				f0 = ANS_M - 1
+			}
+			voxelF0[voxelCount] = f0
+			voxelCount++
+
 			if actual == pred {
-				isMatchCounts[ctx][1]++
+				n1[ctx]++
 				pred3dVoxelMatch++
 			} else {
-				isMatchCounts[ctx][0]++
+				n0[ctx]++
 				pred3dVoxelMismatch++
 				localActual := predValToLocal[actual]
 				var localPred uint16
@@ -641,20 +654,20 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 				mapped := mapResidual(localActual, localPred)
 				residualCounts[mapped]++
 			}
+
+			if n0[ctx]+n1[ctx] > 128 {
+				n0[ctx] = (n0[ctx] + 1) >> 1
+				n1[ctx] = (n1[ctx] + 1) >> 1
+			}
 		}
 	}
 
-	isMatchFreqs := make([][]uint32, 4)
-	isMatchCum := make([][]uint32, 4)
-	for ctx := 0; ctx < 4; ctx++ {
-		isMatchFreqs[ctx] = NormalizeCounts(isMatchCounts[ctx])
-		isMatchCum[ctx] = BuildCumFreqs(isMatchFreqs[ctx])
-	}
 	residualFreqs := GetParametricResidualFreqs(K, ResidualPowerExponent)
 	residualCum := BuildCumFreqs(residualFreqs)
 
 	enc := NewRANSEncoder()
 
+	voxelCount = 4095
 	for sb := 7; sb >= 0; sb-- {
 		sbH := subBlocks[sb]
 		idxs := subBlockIdxs[sb]
@@ -663,10 +676,13 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			idx := idxs[i]
 			actual := blocks[idx]
 			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
-			ctx := ctxArray[idx]
+
+			f0 := voxelF0[voxelCount]
+			voxelCount--
+			f1 := ANS_M - f0
 
 			if actual == pred {
-				enc.EncodeSymbol(isMatchCum[ctx][1], isMatchFreqs[ctx][1])
+				enc.EncodeSymbol(f0, f1)
 			} else {
 				localActual := predValToLocal[actual]
 				var localPred uint16
@@ -677,7 +693,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 				}
 				mapped := mapResidual(localActual, localPred)
 				enc.EncodeSymbol(residualCum[mapped], residualFreqs[mapped])
-				enc.EncodeSymbol(isMatchCum[ctx][0], isMatchFreqs[ctx][0])
+				enc.EncodeSymbol(0, f0)
 			}
 		}
 	}
@@ -685,9 +701,6 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	ansBytes := enc.Flush()
 
 	bw := &BitWriter{}
-	for ctx := 0; ctx < 4; ctx++ {
-		writeVarFreq(bw, isMatchFreqs[ctx][0])
-	}
 	dcBits := getBitsPerIndex(K)
 	for sb := 0; sb < 8; sb++ {
 		sbH := subBlocks[sb]
@@ -767,12 +780,11 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 
 	br := &BitReader{buf: headerBytes}
 
-	isMatchFreqs := make([][]uint32, 4)
-	isMatchCum := make([][]uint32, 4)
-	for ctx := 0; ctx < 4; ctx++ {
-		f0 := readVarFreq(br)
-		isMatchFreqs[ctx] = []uint32{f0, ANS_M - f0}
-		isMatchCum[ctx] = BuildCumFreqs(isMatchFreqs[ctx])
+	n0 := make([]uint32, 24)
+	n1 := make([]uint32, 24)
+	for i := range n0 {
+		n0[i] = 1
+		n1[i] = 16
 	}
 
 	residualFreqs := GetParametricResidualFreqs(K, ResidualPowerExponent)
@@ -868,6 +880,14 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 					dn = getVoxelGlobal(rx, ry-1, rz-1, height, reconstructedRegion)
 				}
 			}
+			var agreement int
+			if w == n && n == d {
+				agreement = 2
+			} else if w == n || w == d || n == d {
+				agreement = 1
+			} else {
+				agreement = 0
+			}
 			var wIsSolid, nIsSolid, dIsSolid int
 			if w != 0 {
 				wIsSolid = 1
@@ -878,17 +898,33 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			if d != 0 {
 				dIsSolid = 1
 			}
-			ctx := classifyContext(wIsSolid, nIsSolid, dIsSolid)
+			solidCtx := (wIsSolid << 2) | (nIsSolid << 1) | dIsSolid
+			ctx := agreement*8 + solidCtx
 			pred := predictMode(sbH.mode, sbH.dcVal, w, n, d, nw, dw, dn)
+
+			f0 := (n0[ctx] * ANS_M) / (n0[ctx] + n1[ctx])
+			if f0 < 1 {
+				f0 = 1
+			} else if f0 > ANS_M-1 {
+				f0 = ANS_M - 1
+			}
+			f1 := ANS_M - f0
 
 			isMatchSlot := dec.GetCurrentFreq()
 			var isMatch uint32
-			if isMatchSlot < isMatchCum[ctx][1] {
+			if isMatchSlot < f0 {
 				isMatch = 0
-				dec.Advance(isMatchCum[ctx][0], isMatchFreqs[ctx][0])
+				dec.Advance(0, f0)
+				n0[ctx]++
 			} else {
 				isMatch = 1
-				dec.Advance(isMatchCum[ctx][1], isMatchFreqs[ctx][1])
+				dec.Advance(f0, f1)
+				n1[ctx]++
+			}
+
+			if n0[ctx]+n1[ctx] > 128 {
+				n0[ctx] = (n0[ctx] + 1) >> 1
+				n1[ctx] = (n1[ctx] + 1) >> 1
 			}
 
 			var val uint16
