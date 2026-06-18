@@ -307,9 +307,8 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 		for z := range 16 {
 			rz := baseZ + z
 			base := ry*262144 + rz*512 + baseX
-			for x := range 16 {
-				reconstructedRegion[base+x] = blocks[y*256+z*16+x]
-			}
+			sectionBase := y*256 + z*16
+			copy(reconstructedRegion[base:base+16], blocks[sectionBase:sectionBase+16])
 		}
 	}
 

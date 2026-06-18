@@ -743,12 +743,7 @@ func PredictVoxelPrecalculated(mode int, dcVal uint16, idx int, wArray, nArray, 
 
 // isAirSection reports whether every voxel in the section is air (0).
 func isAirSection(blocks []uint16) bool {
-	for _, v := range blocks {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
+	return allZeroU16SIMD(blocks)
 }
 
 // causalNeighborsAir reports whether the three causal neighbor planes that an
@@ -760,47 +755,8 @@ func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int
 	baseX := cx * 16
 	baseY := secIdx * 16
 	baseZ := cz * 16
-
-	// West face: x = baseX-1, over the section's y,z extent.
-	if baseX > 0 {
-		rx := baseX - 1
-		for dy := range 16 {
-			ry := baseY + dy
-			base := ry*262144 + baseZ*512 + rx
-			for dz := range 16 {
-				if reconstructedRegion[base+dz*512] != 0 {
-					return false
-				}
-			}
-		}
-	}
-	// North face: z = baseZ-1, over the section's x,y extent.
-	if baseZ > 0 {
-		rz := baseZ - 1
-		for dy := range 16 {
-			ry := baseY + dy
-			base := ry*262144 + rz*512 + baseX
-			for dx := range 16 {
-				if reconstructedRegion[base+dx] != 0 {
-					return false
-				}
-			}
-		}
-	}
-	// Down face: y = baseY-1, over the section's x,z extent.
-	if baseY > 0 {
-		ry := baseY - 1
-		for dz := range 16 {
-			rz := baseZ + dz
-			base := ry*262144 + rz*512 + baseX
-			for dx := range 16 {
-				if reconstructedRegion[base+dx] != 0 {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	_ = height
+	return causalNeighborsAirSIMD(reconstructedRegion, baseX, baseY, baseZ)
 }
 
 // EncodeSection3DPredRegion encodes a section with region-level causal checks.

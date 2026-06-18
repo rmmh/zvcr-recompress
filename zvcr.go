@@ -1023,12 +1023,7 @@ func uint64SliceEqual(a, b []uint64) bool {
 }
 
 func allZeroU16(s []uint16) bool {
-	for _, v := range s {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
+	return allZeroU16SIMD(s)
 }
 
 func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16, matchN0, matchN1 []uint32) ([]uint16, error) {
