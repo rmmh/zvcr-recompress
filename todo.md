@@ -364,11 +364,84 @@ richer context. Roughly in expected-value order:
 
 ## Speed ideas
 
+- [x] **(anvil) Reuse the model across regions instead of reallocating — DONE
+      (commit "anvil: reuse model across regions", encode 82 -> ~89 Mvox/s,
+      decode 110 -> ~113 Mvox/s; ratio unchanged).** `newAnvilModel` allocated and
+      zeroed a ~352 MB pointer-bearing context store once per region (twice
+      counting the decode nested inside `EncodeZVRegion`), showing as ~12% of
+      runtime in `memclrNoHeapPointers`. Now allocated once into `sharedAnvilModel`
+      and `reset()` between regions, clearing only the contexts a region touched
+      (tracked in `m.touched`, recorded when a context list first becomes
+      non-empty — a context's bitChances are only touched while its list is
+      non-empty, so this captures the full dirty set). Safe because the codec runs
+      strictly sequentially. This was the one clean speed win from the speedup pass.
+
+  Profiling notes for the next person (measured `-percent 2 -bench`, encode+decode):
+  after the model-reuse win the remaining time is ~50% serial coding core (see the
+  memory-latency dead-end above), ~7% `memclrNoHeapPointers` from *per-section*
+  scratch allocations, and the rest unpack/zstd/rANS. The two obvious profile leads
+  (GC scan, per-bit divide) are mirages — see dead ends. Realistic remaining levers,
+  all ratio-neutral, none expected above ~single-digit %:
+
+- [ ] **Pool the per-section scratch buffers (attacks the residual ~7% memclr).**
+      Decode allocates `res := make([]uint16, 4096)` per section; encode allocates
+      `e.recs` (cap 8192) per section plus the `serialized`/`packBytesToUint64`
+      buffers. All are sized by the section, not the data, and could be reused from
+      a per-model scratch arena (the model is already region-persistent, so hang the
+      buffers off it). Cheap, low-risk, directly targets `mallocgcSmallNoscan` ->
+      `memclrNoHeapPointers`. Measure: it may also be partly hidden by concurrent GC.
+
+- [ ] **Encoder-side software prefetch of the next context (encode-only, speculative).**
+      On *encode* every neighbor is already in `reconstructedRegion` before coding,
+      so the encoder can compute `anvilCtx` for voxel x+1 (or x+k) and prefetch
+      `zeroCtx[ctx]`/the list one iteration ahead, hiding the cache miss that
+      dominates the core. Does **not** work on decode (the W neighbor for x+1 is the
+      value being decoded at x — a true serial dependency). Go has no prefetch
+      intrinsic; needs a tiny asm stub (`PREFETCHT0`) like the existing SIMD stubs.
+      Ratio-neutral; only worth it if the encode core is prefetch-limited (verify the
+      miss is actually exposed and not already overlapped before writing asm).
+
 - [ ] **Reduce per-residual O(K) cost.** The candidate map/unmap added an O(K) scan per
       residual (~7% of voxels). Profile and see if it's worth optimizing (e.g. small
       bitset for candidate membership, or skip the scan when nCand==0).
 
 ## Notes / dead ends (don't repeat)
+
+- **(anvil/speed) The codec is memory-latency-bound on the random context lookup;
+  the profile's "GC" and "divide" costs are mostly mirages.** Hot path is
+  `codeVoxelEnc/Dec` + `bit` + `update` + `bumpCtx` (~50% of samples), and what
+  stalls it is the cache-miss-class load into the 4M-entry context store at the
+  Lemire-hashed `anvilCtx` slot — one effectively-random access per voxel. That
+  sparsity is exactly what buys the ratio (AN6 chose 22 bits *because* finer
+  contexts compress better), so it can't be shrunk without regressing ratio. Two
+  consequences measured the hard way (both reverted):
+  - **Reciprocal-multiply for the `bitChance.update` divide is noise/negative.**
+    `n=count+delta` is bounded (≤19), so `diff/n` was replaced by a verified
+    `(diff*recip[n])>>32` table. `update` was 7% flat in the profile, but the
+    divide overlaps the context-load latency — the CPU is stalled on memory anyway
+    — so removing it freed nothing (decode ~115 -> ~111 Mvox/s, slightly worse).
+    Don't retry per-bit divide elimination.
+  - **Array-of-structs + pointerless context store buys ~3%, not worth it.** Packed
+    `zeroCtx/oneCtx/twoCtx/threeCtx/ctxHits` into one `ctxEntry[ctx]` (one cache
+    line/voxel) and moved the per-context symbol/freq lists into flat `symPool`/
+    `freqPool` arenas (referenced by off+len), eliminating the 8.4M slice-header
+    pointers the GC scanned. It worked as designed — profiled `scanobject` dropped
+    16% -> 1.2% — but wall-clock only moved ~+3% (enc ~88 -> ~90, dec ~111 -> ~114
+    over 4 runs each) because Go's **concurrent** GC was already hiding most of
+    that scan on spare cores, and the freed cycles were re-spent on pool-index
+    bounds checks. Verified lossless, ratio identical, but the pool-allocator
+    complexity isn't worth a noise-level gain. Reverted; design is in git history
+    if a future change makes the context store hot enough to revisit.
+
+- **(anvil/speed) SIMD is the wrong tool for the coding core — exhausted.** The
+  inner loop is a strict serial recurrence: each voxel's context depends on the
+  previous decoded voxel (the W neighbor), the per-bit `bitChance` model updates
+  in place, and the rANS state is sequential. Nothing vectorizes across voxels.
+  Interleaved/multi-stream rANS (the classic SIMD/ILP rANS win) needs independent
+  or static probabilities; splitting the adaptive model into N sub-streams
+  fragments it and regresses ratio (already tried — "split rANS streams regressed
+  too much, no speed win"). The only SIMD-amenable work is the bulk memory scans
+  (`causalNeighborsAirSIMD`, `allZeroU16SIMD`), which are already vectorized.
 
 - **(anvil) Explicit escape bit is noise.** The context-list escape is coded as the
   sentinel value `len-1` through `rankNz`. Splitting it into a dedicated per-(agr,len)
