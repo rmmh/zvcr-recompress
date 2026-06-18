@@ -103,50 +103,96 @@ func computeF0(n0, n1 uint32) uint32 {
 // separate empirically measured profile per agreement value. Each profile has a
 // steep head (measured) and a roughly geometric tail (extrapolated) which a single
 // power law cannot fit. Indices beyond the head use the per-profile tail ratio.
-var residualProfileHeads = [3][]float64{
-	{ // agr=0 (all three causal neighbors differ)
-		0.4659, 0.3803, 0.0694, 0.0175, 0.0097, 0.0085, 0.0081, 0.0071,
-		0.0060, 0.0052, 0.0045, 0.0037, 0.0030, 0.0025, 0.0019, 0.0016,
-		0.0013, 0.0009, 0.0007, 0.0006, 0.0004, 0.0003, 0.0002, 0.0002,
+// residualProfileHeads is indexed by [agreement][nCand]. The residual symbol
+// distribution depends not only on neighbor agreement but very strongly on how
+// many distinct causal candidate values exist (nCand): symbols [0,nCand) are
+// candidate hits and the distribution falls off sharply at symbol nCand. For
+// example at agr=1 the first candidate is right ~91% of the time when nCand==1
+// but only ~62% when nCand==2 and ~38% when nCand==3 — a single per-agreement
+// profile cannot fit all three. Each head was measured empirically over the
+// corpus; under-sampled (agr,nCand) cells are left nil and resolved by
+// residualHead to the nearest well-sampled profile. Indices beyond a head use a
+// geometric tail extrapolated from the head's last two entries.
+var residualProfileHeads = [3][7][]float64{
+	0: {
+		1: {0.8705, 0.0452, 0.0231, 0.0145, 0.0102, 0.0076, 0.0057, 0.0051, 0.0043, 0.0028, 0.0020, 0.0020, 0.0016, 0.0012, 0.0009, 0.0006, 0.0005, 0.0005, 0.0004, 0.0003, 0.0002, 0.0002, 0.0001, 0.0001},
+		2: {0.5068, 0.4124, 0.0200, 0.0102, 0.0081, 0.0071, 0.0064, 0.0055, 0.0046, 0.0039, 0.0033, 0.0026, 0.0020, 0.0016, 0.0012, 0.0010, 0.0007, 0.0006, 0.0004, 0.0003, 0.0003, 0.0002, 0.0002, 0.0001},
+		3: {0.3623, 0.3001, 0.2073, 0.0230, 0.0129, 0.0120, 0.0123, 0.0108, 0.0098, 0.0086, 0.0076, 0.0064, 0.0054, 0.0044, 0.0035, 0.0028, 0.0023, 0.0018, 0.0014, 0.0011, 0.0009, 0.0007, 0.0005, 0.0005},
+		4: {0.2402, 0.2257, 0.2214, 0.1393, 0.0274, 0.0172, 0.0150, 0.0145, 0.0132, 0.0119, 0.0111, 0.0103, 0.0093, 0.0080, 0.0067, 0.0054, 0.0046, 0.0035, 0.0027, 0.0023, 0.0020, 0.0014, 0.0013, 0.0011},
+		5: {0.1601, 0.1693, 0.2487, 0.1226, 0.1048, 0.0288, 0.0183, 0.0166, 0.0169, 0.0141, 0.0142, 0.0122, 0.0110, 0.0093, 0.0080, 0.0076, 0.0067, 0.0051, 0.0046, 0.0036, 0.0033, 0.0032, 0.0025, 0.0014},
 	},
-	{ // agr=1 (exactly two causal neighbors agree)
-		0.8600, 0.0639, 0.0207, 0.0115, 0.0091, 0.0078, 0.0061, 0.0047,
-		0.0037, 0.0029, 0.0023, 0.0018, 0.0014, 0.0010, 0.0008, 0.0006,
-		0.0004, 0.0003, 0.0002, 0.0002, 0.0001, 0.0001, 0.0001, 0.0001,
+	1: {
+		0: {0.4875, 0.1737, 0.0938, 0.0637, 0.0431, 0.0346, 0.0297, 0.0177, 0.0136, 0.0094, 0.0079, 0.0064, 0.0046, 0.0033, 0.0026, 0.0018, 0.0016, 0.0009, 0.0009, 0.0006, 0.0005, 0.0003, 0.0004, 0.0002},
+		1: {0.9108, 0.0323, 0.0138, 0.0098, 0.0077, 0.0060, 0.0047, 0.0036, 0.0028, 0.0021, 0.0016, 0.0012, 0.0009, 0.0007, 0.0005, 0.0004, 0.0003, 0.0002, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001},
+		2: {0.6210, 0.2325, 0.0375, 0.0181, 0.0144, 0.0159, 0.0122, 0.0097, 0.0079, 0.0066, 0.0055, 0.0043, 0.0034, 0.0026, 0.0020, 0.0015, 0.0012, 0.0009, 0.0007, 0.0005, 0.0004, 0.0003, 0.0002, 0.0002},
+		3: {0.3815, 0.2438, 0.2010, 0.0335, 0.0181, 0.0177, 0.0182, 0.0142, 0.0119, 0.0105, 0.0092, 0.0077, 0.0067, 0.0054, 0.0044, 0.0035, 0.0027, 0.0022, 0.0017, 0.0013, 0.0010, 0.0008, 0.0007, 0.0005},
+		4: {0.2220, 0.2086, 0.2112, 0.1569, 0.0282, 0.0187, 0.0211, 0.0217, 0.0182, 0.0159, 0.0142, 0.0125, 0.0092, 0.0079, 0.0071, 0.0056, 0.0047, 0.0033, 0.0024, 0.0023, 0.0014, 0.0014, 0.0012, 0.0008},
 	},
-	{ // agr=2 (all three causal neighbors agree)
-		0.5867, 0.1403, 0.0787, 0.0535, 0.0414, 0.0321, 0.0233, 0.0154,
-		0.0096, 0.0061, 0.0038, 0.0025, 0.0017, 0.0012, 0.0009, 0.0006,
-		0.0005, 0.0004, 0.0003, 0.0002, 0.0002, 0.0001, 0.0001, 0.0001,
+	2: {
+		0: {0.4943, 0.1602, 0.0994, 0.0691, 0.0530, 0.0406, 0.0294, 0.0194, 0.0121, 0.0076, 0.0047, 0.0030, 0.0020, 0.0014, 0.0010, 0.0007, 0.0005, 0.0004, 0.0003, 0.0002, 0.0002, 0.0001, 0.0001, 0.0001},
+		1: {0.7931, 0.0882, 0.0359, 0.0222, 0.0161, 0.0128, 0.0095, 0.0066, 0.0045, 0.0031, 0.0022, 0.0015, 0.0011, 0.0008, 0.0006, 0.0005, 0.0003, 0.0003, 0.0002, 0.0002, 0.0001, 0.0001, 0.0001, 0.0001},
+		2: {0.4216, 0.3164, 0.0966, 0.0370, 0.0257, 0.0269, 0.0225, 0.0147, 0.0097, 0.0070, 0.0049, 0.0036, 0.0030, 0.0024, 0.0017, 0.0013, 0.0012, 0.0008, 0.0006, 0.0004, 0.0005, 0.0003, 0.0002, 0.0002},
+		3: {0.2585, 0.1968, 0.1889, 0.1127, 0.0321, 0.0287, 0.0532, 0.0299, 0.0224, 0.0114, 0.0117, 0.0100, 0.0078, 0.0067, 0.0041, 0.0041, 0.0030, 0.0028, 0.0023, 0.0025, 0.0013, 0.0011, 0.0013, 0.0014},
 	},
 }
 
-var residualTailRatios = [3]float64{0.82, 0.77, 0.66}
+// residualHead returns the measured profile head for (agr, nCand), falling back
+// to the nearest well-sampled cell (same nCand, else progressively lower nCand)
+// for under-sampled combinations that were left nil above.
+func residualHead(agr, nCand int) []float64 {
+	for nc := nCand; nc >= 0; nc-- {
+		for _, a := range [3]int{agr, 1, 0} {
+			if h := residualProfileHeads[a][nc]; h != nil {
+				return h
+			}
+		}
+	}
+	return residualProfileHeads[1][1]
+}
 
-func residualProfile(agr, i int) float64 {
-	head := residualProfileHeads[agr]
+func residualProfile(agr, nCand, i int) float64 {
+	head := residualHead(agr, nCand)
 	last := len(head) - 1
 	if i <= last {
 		return head[i]
 	}
-	return head[last] * math.Pow(residualTailRatios[agr], float64(i-last))
+	r := 0.66
+	if head[last] > 0 && head[last-1] > 0 {
+		r = head[last] / head[last-1]
+		if r > 0.9 {
+			r = 0.9
+		} else if r < 0.3 {
+			r = 0.3
+		}
+	}
+	return head[last] * math.Pow(r, float64(i-last))
 }
 
-// Residual frequency / cumulative / slot tables are cached per (agreement, K).
+// Residual frequency / cumulative / slot tables are cached per (agreement, nCand, K).
 var (
 	residualFreqsCacheMu sync.Mutex
-	residualFreqsCache   = [3]map[int][]uint32{{}, {}, {}}
+	residualFreqsCache   [3][7]map[int][]uint32
 	dcFreqsCacheMu       sync.Mutex
 	dcFreqsCache         = map[int][]uint32{}
 	residualSlotCacheMu  sync.Mutex
-	residualSlotCache    = [3]map[int][]uint16{{}, {}, {}}
+	residualSlotCache    [3][7]map[int][]uint16
 )
 
+func init() {
+	for a := 0; a < 3; a++ {
+		for nc := 0; nc < 7; nc++ {
+			residualFreqsCache[a][nc] = map[int][]uint32{}
+			residualSlotCache[a][nc] = map[int][]uint16{}
+		}
+	}
+}
+
 // getResidualSlotTable returns a slot->symbol lookup table of length ANS_M for the
-// residual distribution of agreement agr and palette size K, enabling O(1) decode.
-func getResidualSlotTable(agr, K int, residualCum []uint32) []uint16 {
+// residual distribution of agreement agr, candidate count nCand and palette size
+// K, enabling O(1) decode.
+func getResidualSlotTable(agr, nCand, K int, residualCum []uint32) []uint16 {
 	residualSlotCacheMu.Lock()
-	if t, ok := residualSlotCache[agr][K]; ok {
+	if t, ok := residualSlotCache[agr][nCand][K]; ok {
 		residualSlotCacheMu.Unlock()
 		return t
 	}
@@ -160,28 +206,28 @@ func getResidualSlotTable(agr, K int, residualCum []uint32) []uint16 {
 	}
 
 	residualSlotCacheMu.Lock()
-	residualSlotCache[agr][K] = table
+	residualSlotCache[agr][nCand][K] = table
 	residualSlotCacheMu.Unlock()
 	return table
 }
 
-func GetResidualFreqs(agr, K int) []uint32 {
+func GetResidualFreqs(agr, nCand, K int) []uint32 {
 	residualFreqsCacheMu.Lock()
-	if c, ok := residualFreqsCache[agr][K]; ok {
+	if c, ok := residualFreqsCache[agr][nCand][K]; ok {
 		residualFreqsCacheMu.Unlock()
 		return c
 	}
 	residualFreqsCacheMu.Unlock()
 
-	freqs := computeResidualFreqs(agr, K)
+	freqs := computeResidualFreqs(agr, nCand, K)
 
 	residualFreqsCacheMu.Lock()
-	residualFreqsCache[agr][K] = freqs
+	residualFreqsCache[agr][nCand][K] = freqs
 	residualFreqsCacheMu.Unlock()
 	return freqs
 }
 
-func computeResidualFreqs(agr, K int) []uint32 {
+func computeResidualFreqs(agr, nCand, K int) []uint32 {
 	freqs := make([]uint32, K)
 	if K == 0 {
 		return freqs
@@ -193,12 +239,12 @@ func computeResidualFreqs(agr, K int) []uint32 {
 
 	sum := 0.0
 	for i := 0; i < K; i++ {
-		sum += residualProfile(agr, i)
+		sum += residualProfile(agr, nCand, i)
 	}
 
 	actualSum := uint32(0)
 	for i := 0; i < K; i++ {
-		w := residualProfile(agr, i)
+		w := residualProfile(agr, nCand, i)
 		val := uint32((w / sum) * float64(ANS_M-uint32(K)))
 		freqs[i] = val + 1
 		actualSum += freqs[i]
@@ -237,8 +283,8 @@ func computeDCFreqs(K int) []uint32 {
 		freqs[0] = ANS_M
 		return freqs
 	}
-	// Give symbol 0 a high probability: 87.5% of ANS_M (3584)
-	freqs[0] = 3584
+	// Give symbol 0 a high probability: 87.5% of ANS_M
+	freqs[0] = ANS_M * 7 / 8
 	remaining := ANS_M - freqs[0]
 
 	numOthers := K - 1
@@ -965,6 +1011,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	var voxelMatch [4096]bool
 	var voxelMapped [4096]uint16
 	var voxelAgr [4096]uint8
+	var voxelNCand [4096]uint8
 	voxelCount := 0
 	residualCounts := make([]uint32, K)
 
@@ -1019,6 +1066,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 				mapped := mapResidualCand(localActual, localPred, &cands, nCand)
 				voxelMapped[voxelCount] = mapped
 				voxelAgr[voxelCount] = uint8(ctx / 8)
+				voxelNCand[voxelCount] = uint8(nCand)
 				residualCounts[mapped]++
 			}
 			voxelCount++
@@ -1030,12 +1078,14 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		}
 	}
 
-	// One residual freq/cum table per agreement level (0,1,2).
-	var residualFreqsByAgr [3][]uint32
-	var residualCumByAgr [3][]uint32
+	// One residual freq/cum table per (agreement, nCand) context.
+	var residualFreqsByCtx [3][7][]uint32
+	var residualCumByCtx [3][7][]uint32
 	for a := 0; a < 3; a++ {
-		residualFreqsByAgr[a] = GetResidualFreqs(a, K)
-		residualCumByAgr[a] = BuildCumFreqs(residualFreqsByAgr[a])
+		for nc := 0; nc < 7; nc++ {
+			residualFreqsByCtx[a][nc] = GetResidualFreqs(a, nc, K)
+			residualCumByCtx[a][nc] = BuildCumFreqs(residualFreqsByCtx[a][nc])
+		}
 	}
 
 	enc := NewRANSEncoder()
@@ -1048,8 +1098,9 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			enc.EncodeSymbol(f0, ANS_M-f0)
 		} else {
 			agr := voxelAgr[voxelCount]
+			nc := voxelNCand[voxelCount]
 			mapped := voxelMapped[voxelCount]
-			enc.EncodeSymbol(residualCumByAgr[agr][mapped], residualFreqsByAgr[agr][mapped])
+			enc.EncodeSymbol(residualCumByCtx[agr][nc][mapped], residualFreqsByCtx[agr][nc][mapped])
 			enc.EncodeSymbol(0, f0)
 		}
 	}
@@ -1155,14 +1206,16 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 		n1[i] = 16
 	}
 
-	// One residual freq/cum/slot table per agreement level (0,1,2).
-	var residualFreqsByAgr [3][]uint32
-	var residualCumByAgr [3][]uint32
-	var residualSlot2SymByAgr [3][]uint16
+	// One residual freq/cum/slot table per (agreement, nCand) context.
+	var residualFreqsByCtx [3][7][]uint32
+	var residualCumByCtx [3][7][]uint32
+	var residualSlot2SymByCtx [3][7][]uint16
 	for a := 0; a < 3; a++ {
-		residualFreqsByAgr[a] = GetResidualFreqs(a, K)
-		residualCumByAgr[a] = BuildCumFreqs(residualFreqsByAgr[a])
-		residualSlot2SymByAgr[a] = getResidualSlotTable(a, K, residualCumByAgr[a])
+		for nc := 0; nc < 7; nc++ {
+			residualFreqsByCtx[a][nc] = GetResidualFreqs(a, nc, K)
+			residualCumByCtx[a][nc] = BuildCumFreqs(residualFreqsByCtx[a][nc])
+			residualSlot2SymByCtx[a][nc] = getResidualSlotTable(a, nc, K, residualCumByCtx[a][nc])
+		}
 	}
 
 	type subBlockHeader struct {
@@ -1317,14 +1370,13 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 				val = pred
 			} else {
 				agr := ctx / 8
-				resSlot := dec.GetCurrentFreq()
-				mapped := residualSlot2SymByAgr[agr][resSlot]
-				dec.Advance(residualCumByAgr[agr][mapped], residualFreqsByAgr[agr][mapped])
 				localPred := valToLocal[pred]
 				if localPred == 0xFFFF {
 					localPred = uint16(K)
 				}
-				// Rebuild the same causal candidate list the encoder used.
+				// Rebuild the same causal candidate list the encoder used. This
+				// must happen before decoding the residual symbol because nCand
+				// selects the residual context (and is fully causal).
 				rawCands := [6]uint16{w, n, d, nw, dw, dn}
 				var cands [6]uint16
 				nCand := 0
@@ -1345,6 +1397,9 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 						nCand++
 					}
 				}
+				resSlot := dec.GetCurrentFreq()
+				mapped := residualSlot2SymByCtx[agr][nCand][resSlot]
+				dec.Advance(residualCumByCtx[agr][nCand][mapped], residualFreqsByCtx[agr][nCand][mapped])
 				localActual := unmapResidualCand(mapped, localPred, &cands, nCand)
 				if int(localActual) < K {
 					val = palette[localActual]
