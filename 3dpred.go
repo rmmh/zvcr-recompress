@@ -36,7 +36,8 @@ const (
 //     cluster spatially (ore veins, foliage, structure surfaces).
 const baseMatchCtx = 24
 const yBucketCount = 384
-const matchCtxCount = baseMatchCtx * yBucketCount * 2
+const clusterLevels = 4
+const matchCtxCount = baseMatchCtx * yBucketCount * clusterLevels
 
 // yBucket maps a section index + within-section y to a per-block world-Y context
 // bucket. secIdx is < sectionCount (<= 24 for the overworld); nether/end (16
@@ -49,35 +50,44 @@ func yBucket(secIdx, y int) int {
 	return b
 }
 
-// clusterCtx reports whether any of the three causal in-section neighbors
-// (west, north, down) of voxel idx was a mismatch. Boundary neighbors that fall
+// clusterCtx counts how many of the three causal in-section neighbors (west,
+// north, down) of voxel idx were mismatches (0..3). Boundary neighbors that fall
 // outside the 16³ section contribute 0 (their mismatch state is unavailable to
 // the decoder). The result is fully reconstructible on decode.
 func clusterCtx(idx int, mismatchAt *[4096]bool) int {
 	x := idx & 15
 	z := (idx >> 4) & 15
 	y := idx >> 8
-	if (x > 0 && mismatchAt[idx-1]) ||
-		(z > 0 && mismatchAt[idx-16]) ||
-		(y > 0 && mismatchAt[idx-256]) {
-		return 1
+	c := 0
+	if x > 0 && mismatchAt[idx-1] {
+		c++
 	}
-	return 0
+	if z > 0 && mismatchAt[idx-16] {
+		c++
+	}
+	if y > 0 && mismatchAt[idx-256] {
+		c++
+	}
+	return c
 }
 
-// initMatchPriors seeds the binary-match-coder counts. Base (cluster=0, even
-// index) contexts get the bulk prior (~6% mismatch); cluster=1 (odd index)
-// contexts — voxels next to a mismatch — get a prior reflecting their much
-// higher mismatch rate, so they don't pay a warmup penalty before adapting.
+// clusterPriors holds the seed (n0, n1) per cluster level: the more causal
+// neighbors mismatched, the higher the prior mismatch rate, so a cold context is
+// useful before it adapts. Levels: 0 ~6%, 1 ~25%, 2 ~40%, 3 ~50%.
+var clusterPriors = [clusterLevels][2]uint32{
+	{1, 16},
+	{3, 9},
+	{2, 3},
+	{1, 1},
+}
+
+// initMatchPriors seeds the binary-match-coder counts. The cluster level is the
+// lowest factor of the context index (ctx % clusterLevels), so seed by that.
 func initMatchPriors(n0, n1 []uint32) {
 	for i := range n0 {
-		if i&1 == 1 {
-			n0[i] = 3
-			n1[i] = 9
-		} else {
-			n0[i] = 1
-			n1[i] = 16
-		}
+		p := clusterPriors[i%clusterLevels]
+		n0[i] = p[0]
+		n1[i] = p[1]
 	}
 }
 
@@ -1112,7 +1122,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			actual := blocks[idx]
 			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
 			base := ctxArray[idx]
-			ctx := (base*yBucketCount+yBucket(secIdx, idx>>8))*2 + clusterCtx(idx, &mismatchAt)
+			ctx := (base*yBucketCount+yBucket(secIdx, idx>>8))*clusterLevels + clusterCtx(idx, &mismatchAt)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
 			voxelF0[voxelCount] = f0
@@ -1462,7 +1472,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			}
 			solidCtx := (wIsSolid << 2) | (nIsSolid << 1) | dIsSolid
 			base := agreement*8 + solidCtx
-			ctx := (base*yBucketCount+yBucket(secIdx, y))*2 + clusterCtx(idx, &mismatchAt)
+			ctx := (base*yBucketCount+yBucket(secIdx, y))*clusterLevels + clusterCtx(idx, &mismatchAt)
 			pred := predictMode(sbH.mode, sbH.dcVal, w, n, d, nw, dw, dn)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
