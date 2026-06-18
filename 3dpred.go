@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 )
 
 var ResidualPowerExponent = 1.55
@@ -95,7 +96,55 @@ func computeF0(n0, n1 uint32) uint32 {
 }
 
 // GetParametricResidualFreqs returns a normalized power-law frequency table.
+var (
+	residualFreqsCacheMu sync.Mutex
+	residualFreqsCache    = map[int][]uint32{}
+	dcFreqsCacheMu        sync.Mutex
+	dcFreqsCache          = map[int][]uint32{}
+	residualSlotCacheMu   sync.Mutex
+	residualSlotCache     = map[int][]uint16{}
+)
+
+// getResidualSlotTable returns a slot->symbol lookup table of length ANS_M for
+// the residual distribution of palette size K, enabling O(1) rANS decode.
+func getResidualSlotTable(K int, residualCum []uint32) []uint16 {
+	residualSlotCacheMu.Lock()
+	if t, ok := residualSlotCache[K]; ok {
+		residualSlotCacheMu.Unlock()
+		return t
+	}
+	residualSlotCacheMu.Unlock()
+
+	table := make([]uint16, ANS_M)
+	for sym := 0; sym < K; sym++ {
+		for s := residualCum[sym]; s < residualCum[sym+1]; s++ {
+			table[s] = uint16(sym)
+		}
+	}
+
+	residualSlotCacheMu.Lock()
+	residualSlotCache[K] = table
+	residualSlotCacheMu.Unlock()
+	return table
+}
+
 func GetParametricResidualFreqs(K int, p float64) []uint32 {
+	residualFreqsCacheMu.Lock()
+	if c, ok := residualFreqsCache[K]; ok {
+		residualFreqsCacheMu.Unlock()
+		return c
+	}
+	residualFreqsCacheMu.Unlock()
+
+	freqs := computeParametricResidualFreqs(K, p)
+
+	residualFreqsCacheMu.Lock()
+	residualFreqsCache[K] = freqs
+	residualFreqsCacheMu.Unlock()
+	return freqs
+}
+
+func computeParametricResidualFreqs(K int, p float64) []uint32 {
 	freqs := make([]uint32, K)
 	if K == 0 {
 		return freqs
@@ -127,6 +176,22 @@ func GetParametricResidualFreqs(K int, p float64) []uint32 {
 
 // GetDCFreqs returns a highly skewed probability distribution for mapped DC values.
 func GetDCFreqs(K int) []uint32 {
+	dcFreqsCacheMu.Lock()
+	if c, ok := dcFreqsCache[K]; ok {
+		dcFreqsCacheMu.Unlock()
+		return c
+	}
+	dcFreqsCacheMu.Unlock()
+
+	freqs := computeDCFreqs(K)
+
+	dcFreqsCacheMu.Lock()
+	dcFreqsCache[K] = freqs
+	dcFreqsCacheMu.Unlock()
+	return freqs
+}
+
+func computeDCFreqs(K int) []uint32 {
 	freqs := make([]uint32, K)
 	if K == 0 {
 		return freqs
@@ -964,6 +1029,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 
 	residualFreqs := GetParametricResidualFreqs(K, ResidualPowerExponent)
 	residualCum := BuildCumFreqs(residualFreqs)
+	residualSlot2Sym := getResidualSlotTable(K, residualCum)
 
 	type subBlockHeader struct {
 		mode  int
@@ -1117,14 +1183,8 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 				val = pred
 			} else {
 				resSlot := dec.GetCurrentFreq()
-				var mapped uint16
-				for sym := 0; sym < K; sym++ {
-					if resSlot >= residualCum[sym] && resSlot < residualCum[sym+1] {
-						mapped = uint16(sym)
-						dec.Advance(residualCum[sym], residualFreqs[sym])
-						break
-					}
-				}
+				mapped := residualSlot2Sym[resSlot]
+				dec.Advance(residualCum[mapped], residualFreqs[mapped])
 				localPred := valToLocal[pred]
 				localActual := unmapResidual(mapped, localPred)
 				if int(localActual) < K {

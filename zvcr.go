@@ -982,6 +982,27 @@ func UnpackSnapshot(snap Snapshot, paletteTable []PaletteEntry, version uint8, l
 	return unpack(snap.PackedData, bits, length, palette, false), nil
 }
 
+func uint64SliceEqual(a, b []uint64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func allZeroU16(s []uint16) bool {
+	for _, v := range s {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16) ([]uint16, error) {
 	if version >= 5 && snap.DataType == 0 {
 		res := make([]uint16, length)
@@ -1158,6 +1179,14 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 			valToLocal[i] = 0xFFFF
 		}
 
+		// Empty-air fast path: most sections are empty sky encoded with a
+		// single shared snapshot that always decodes to all-air when the
+		// causal neighbors are air. Decode it once, then reuse the result for
+		// byte-identical snapshots instead of re-running the per-voxel loop.
+		var emptyAirPacked []uint64
+		var emptyAirPalIdx uint32
+		haveEmptyAir := false
+
 		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
 			seg := zr.Segments[segmentIdx]
 			if seg.HasSegment == 0 {
@@ -1170,11 +1199,27 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 					continue
 				}
 				snap := seg.BlockSections[secIdx][0]
+
+				if snap.DataType == 10 && haveEmptyAir && snap.PaletteIndex == emptyAirPalIdx &&
+					uint64SliceEqual(snap.PackedData, emptyAirPacked) &&
+					causalNeighborsAir(reconstructedRegion, height, cx, cz, secIdx) {
+					// All-air, and reconstructedRegion already holds air here.
+					allBlocks[segmentIdx][secIdx] = make([]uint16, 4096)
+					continue
+				}
+
 				unpacked, err := UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal)
 				if err != nil {
 					return allBlocks, err
 				}
 				allBlocks[segmentIdx][secIdx] = unpacked
+
+				if snap.DataType == 10 && !haveEmptyAir && allZeroU16(unpacked) &&
+					causalNeighborsAir(reconstructedRegion, height, cx, cz, secIdx) {
+					emptyAirPacked = snap.PackedData
+					emptyAirPalIdx = snap.PaletteIndex
+					haveEmptyAir = true
+				}
 
 				// Copy to reconstructed cache if not already done by DecodeSection3DPredRegion
 				if snap.DataType != 10 {
