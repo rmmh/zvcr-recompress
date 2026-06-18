@@ -790,8 +790,37 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		return unique[i] < unique[j]
 	})
 
-	palIdx := findOrCreatePalette(zr, unique)
 	K := len(unique)
+
+	// Constant section: every voxel is the same value, so the length-1 palette
+	// entry already fully determines the contents. Skip the match/residual coder
+	// entirely and emit only the palette reference with empty packed data; the
+	// decoder fills the section from palette[0]. We still write the value into
+	// reconstructedRegion so later sections see correct causal context.
+	if K == 1 {
+		val := unique[0]
+		palIdx := findOrCreatePalette(zr, unique)
+		for y := range 16 {
+			ry := secIdx*16 + y
+			for z := range 16 {
+				rz := cz*16 + z
+				base := ry*262144 + rz*512 + cx*16
+				for x := range 16 {
+					reconstructedRegion[base+x] = val
+				}
+			}
+		}
+		predSeen[val] = false
+		predCounts[val] = 0
+		return Snapshot{
+			DataType:     10,
+			PackedLength: 0,
+			PackedData:   nil,
+			PaletteIndex: palIdx,
+		}
+	}
+
+	palIdx := findOrCreatePalette(zr, unique)
 
 	for i, v := range unique {
 		predValToLocal[v] = uint16(i)
@@ -1217,6 +1246,28 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 		}
 	}
 	K := len(palette)
+
+	// Constant section: encoded as a length-1 palette reference with no packed
+	// data (see EncodeSection3DPredRegion). Fill from palette[0] and update the
+	// reconstruction so later sections get correct causal context.
+	if K == 1 {
+		val := palette[0]
+		res := make([]uint16, 4096)
+		for i := range res {
+			res[i] = val
+		}
+		for y := range 16 {
+			ry := secIdx*16 + y
+			for z := range 16 {
+				rz := cz*16 + z
+				base := ry*262144 + rz*512 + cx*16
+				for x := range 16 {
+					reconstructedRegion[base+x] = val
+				}
+			}
+		}
+		return res, nil
+	}
 
 	if len(snap.PackedData) == 0 {
 		return nil, errors.New("empty PackedData for 3dpred region")
