@@ -25,15 +25,28 @@ const (
 	NUM_MODES
 )
 
-// matchCtxCount is the number of binary-match-coder contexts: the 24 base
-// contexts (agreement×solidCtx from classifyContextAdaptive) times a 2-level
-// "mismatch clustering" signal (whether any of the three causal in-section
-// neighbors was itself a mismatch). Mismatches cluster spatially (ore veins,
-// foliage, structure surfaces), so this sharpens the mismatch probability — the
-// single largest cost in the block stream. A finer 4-level count regressed: the
-// extra contexts don't warm up within a section's 4096 voxels. The 2-level
-// split only pays off paired with initMatchPriors.
-const matchCtxCount = 24 * 2
+// The binary-match-coder context is composed of three reconstructible signals:
+//   - baseMatchCtx (24): agreement{0,1,2} × solidCtx{8} from classifyContextAdaptive
+//   - yBucketCount (24): the section index (world-Y band). Terrain is strongly
+//     layered (bedrock/stone/ore/surface bands), so the mismatch rate varies a lot
+//     by height. This warms up only because M1 persists the counts across the whole
+//     region; per-section it would be far too sparse.
+//   - clusterCtx (2): whether any of the three causal in-section neighbors was a
+//     mismatch (the lowest bit, so initMatchPriors can seed by parity). Mismatches
+//     cluster spatially (ore veins, foliage, structure surfaces).
+const baseMatchCtx = 24
+const yBucketCount = 24
+const matchCtxCount = baseMatchCtx * yBucketCount * 2
+
+// yBucket maps a section index to a y-context bucket. secIdx is < sectionCount
+// (<= 24 for the overworld) so it indexes directly; nether/end (16 sections) use
+// the low buckets only.
+func yBucket(secIdx int) int {
+	if secIdx >= yBucketCount {
+		return yBucketCount - 1
+	}
+	return secIdx
+}
 
 // clusterCtx reports whether any of the three causal in-section neighbors
 // (west, north, down) of voxel idx was a mismatch. Boundary neighbors that fall
@@ -1098,7 +1111,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			actual := blocks[idx]
 			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
 			base := ctxArray[idx]
-			ctx := base*2 + clusterCtx(idx, &mismatchAt)
+			ctx := (base*yBucketCount+yBucket(secIdx))*2 + clusterCtx(idx, &mismatchAt)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
 			voxelF0[voxelCount] = f0
@@ -1448,7 +1461,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			}
 			solidCtx := (wIsSolid << 2) | (nIsSolid << 1) | dIsSolid
 			base := agreement*8 + solidCtx
-			ctx := base*2 + clusterCtx(idx, &mismatchAt)
+			ctx := (base*yBucketCount+yBucket(secIdx))*2 + clusterCtx(idx, &mismatchAt)
 			pred := predictMode(sbH.mode, sbH.dcVal, w, n, d, nw, dw, dn)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
