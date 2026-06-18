@@ -35,17 +35,18 @@ const (
 //     mismatch (the lowest bit, so initMatchPriors can seed by parity). Mismatches
 //     cluster spatially (ore veins, foliage, structure surfaces).
 const baseMatchCtx = 24
-const yBucketCount = 24
+const yBucketCount = 384
 const matchCtxCount = baseMatchCtx * yBucketCount * 2
 
-// yBucket maps a section index to a y-context bucket. secIdx is < sectionCount
-// (<= 24 for the overworld) so it indexes directly; nether/end (16 sections) use
-// the low buckets only.
-func yBucket(secIdx int) int {
-	if secIdx >= yBucketCount {
+// yBucket maps a section index + within-section y to a per-block world-Y context
+// bucket. secIdx is < sectionCount (<= 24 for the overworld); nether/end (16
+// sections) use the low buckets only.
+func yBucket(secIdx, y int) int {
+	b := secIdx*16 + y
+	if b >= yBucketCount {
 		return yBucketCount - 1
 	}
-	return secIdx
+	return b
 }
 
 // clusterCtx reports whether any of the three causal in-section neighbors
@@ -1111,7 +1112,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			actual := blocks[idx]
 			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
 			base := ctxArray[idx]
-			ctx := (base*yBucketCount+yBucket(secIdx))*2 + clusterCtx(idx, &mismatchAt)
+			ctx := (base*yBucketCount+yBucket(secIdx, idx>>8))*2 + clusterCtx(idx, &mismatchAt)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
 			voxelF0[voxelCount] = f0
@@ -1461,7 +1462,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			}
 			solidCtx := (wIsSolid << 2) | (nIsSolid << 1) | dIsSolid
 			base := agreement*8 + solidCtx
-			ctx := (base*yBucketCount+yBucket(secIdx))*2 + clusterCtx(idx, &mismatchAt)
+			ctx := (base*yBucketCount+yBucket(secIdx, y))*2 + clusterCtx(idx, &mismatchAt)
 			pred := predictMode(sbH.mode, sbH.dcVal, w, n, d, nw, dw, dn)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
