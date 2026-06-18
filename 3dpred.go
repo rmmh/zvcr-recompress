@@ -9,7 +9,7 @@ import (
 	"sync"
 )
 
-var ResidualPowerExponent = 1.55
+var ResidualPowerExponent = 1.6
 const (
 	MODE_DC = iota
 	MODE_WEST
