@@ -911,7 +911,9 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 }
 
 // DecodeSection3DPredRegion decodes a section with region-level causal checks.
-func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int) ([]uint16, error) {
+// valToLocal is a caller-provided scratch buffer whose entries must all equal
+// 0xFFFF on entry; this function restores that invariant before returning.
+func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16) ([]uint16, error) {
 	if length != 4096 {
 		return nil, fmt.Errorf("invalid length for 3dpred decoder: %d", length)
 	}
@@ -1006,10 +1008,6 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 	}
 
 	localReconstructed := make([]uint16, length)
-	var valToLocal [65536]uint16
-	for i := range valToLocal {
-		valToLocal[i] = uint16(K)
-	}
 	for i, v := range palette {
 		valToLocal[v] = uint16(i)
 	}
@@ -1142,6 +1140,11 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			rz := cz*16 + z
 			reconstructedRegion[ry*262144+rz*512+rx] = val
 		}
+	}
+
+	// Restore the all-0xFFFF invariant for the next caller.
+	for _, v := range palette {
+		valToLocal[v] = 0xFFFF
 	}
 
 	return localReconstructed, nil

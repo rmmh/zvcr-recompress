@@ -982,7 +982,7 @@ func UnpackSnapshot(snap Snapshot, paletteTable []PaletteEntry, version uint8, l
 	return unpack(snap.PackedData, bits, length, palette, false), nil
 }
 
-func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int) ([]uint16, error) {
+func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16) ([]uint16, error) {
 	if version >= 5 && snap.DataType == 0 {
 		res := make([]uint16, length)
 		for k := range res {
@@ -991,7 +991,7 @@ func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version ui
 		return res, nil
 	}
 
-	return DecodeSection3DPredRegion(snap, paletteTable, length, cx, cz, secIdx, reconstructedRegion, height)
+	return DecodeSection3DPredRegion(snap, paletteTable, length, cx, cz, secIdx, reconstructedRegion, height, valToLocal)
 }
 
 func pack(unpacked []uint16, bits int, palette []uint16, direct bool) []uint64 {
@@ -1153,6 +1153,11 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 		height := sectionCount * 16
 		reconstructedRegion := make([]uint16, 512*height*512)
 
+		var valToLocal [65536]uint16
+		for i := range valToLocal {
+			valToLocal[i] = 0xFFFF
+		}
+
 		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
 			seg := zr.Segments[segmentIdx]
 			if seg.HasSegment == 0 {
@@ -1165,7 +1170,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 					continue
 				}
 				snap := seg.BlockSections[secIdx][0]
-				unpacked, err := UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height)
+				unpacked, err := UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal)
 				if err != nil {
 					return allBlocks, err
 				}

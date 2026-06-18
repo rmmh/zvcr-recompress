@@ -131,12 +131,16 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 
 	// Decode region sequentially
 	decodedRegion := make([]uint16, 512*height*512)
+	var decValToLocal [65536]uint16
+	for i := range decValToLocal {
+		decValToLocal[i] = 0xFFFF
+	}
 	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
 		cx := segmentIdx / 32
 		cz := segmentIdx % 32
 		snap := snapshots[segmentIdx]
 
-		unpacked, err := DecodeSection3DPredRegion(snap, zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height)
+		unpacked, err := DecodeSection3DPredRegion(snap, zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height, &decValToLocal)
 		if err != nil {
 			t.Fatalf("DecodeSection3DPredRegion failed at segment %d: %v", segmentIdx, err)
 		}
@@ -284,6 +288,10 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 	}
 
 	decodedRegion := make([]uint16, 512*height*512)
+	var decValToLocal [65536]uint16
+	for i := range decValToLocal {
+		decValToLocal[i] = 0xFFFF
+	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -293,7 +301,7 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
-			_, _ = DecodeSection3DPredRegion(snapshots[segmentIdx], zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height)
+			_, _ = DecodeSection3DPredRegion(snapshots[segmentIdx], zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height, &decValToLocal)
 		}
 	}
 }
