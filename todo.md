@@ -1,7 +1,8 @@
 # TODO
 
-Ratio is at **0.5087** (geometric mean, `-percent 5`; was 0.5128 before the
-palette order-0 rANS coder). See `CLAUDE.md` for how to measure/verify any of these.
+Ratio is at **0.5051** (geometric mean, `-percent 5`; was 0.5087 before the
+mismatch-clustering match-coder context). See `CLAUDE.md` for how to measure/verify
+any of these.
 
 ## Where the bits go (measured `-percent 2`, each category zstd-1'd separately)
 
@@ -41,15 +42,25 @@ Key facts:
       the legacy layout) triggers when the atom or length alphabet exceeds ~4000 symbols,
       keeping arbitrarily-complex palettes lossless. Measured palette-only entropy at
       `-percent 2`: raw 2.05MB, zstd-1 ~0.437; order-0 rANS reached **0.361 of raw**.
-      Still-open palette headroom (measured, not yet done):
-      - **Context-model the atom stream.** Full order-1 (atom | prev atom in entry) is
-        0.256 of raw but its 910 per-context freq tables are untransmittable. Cheap
-        transmittable proxies measured at `-percent 2`: by-position (cap 12) ~589KB,
-        prev-rank-top32 ~543KB, prev-rank-top64 ~523KB atom bytes vs order-0's 695KB —
-        decoder derives the context (position, or prev-atom's global rank) so only the
-        ~(K+1) extra freq tables ship (~few KB). Likely another ~0.5–1% end-to-end.
-        Adaptive order-1 (no tables) would reach the full 0.256 but needs an
-        arbitrary-total rANS variant + reverse-order model replay; deferred as complex.
+      Still-open palette headroom (re-measured `-percent 2`, 10 regions — earlier
+      "few KB tables / ~0.5-1%" estimate was WRONG, see below):
+      - **Static top-K rank context is a near-dead end.** Freq tables are *per region*
+        (~353-atom dict, ~8.5k entries, ~94k atoms each), so every added context table
+        ships ~10× in the sample / ~500× in the full corpus. Measured atom-stream ideal
+        entropy + sparse-table cost (cells × 2B): order-0 619KB+7KB=**626KB**; top-K=8
+        586KB; top-K=32 550KB; top-K=64 471KB+77KB=**548KB**; full order-1
+        444KB+113KB=**557KB**. Every static variant lands in a ~548-586KB band — only
+        ~6-12% off the atom stream (~0.3% end-to-end) and fragile w.r.t. table coding.
+        Worse, the order-1 structure lives in the *low-frequency* contexts (block-state
+        grammar: each prev atom strongly predicts its successor), so top-K bucketing
+        keeps the cheap-to-model frequent contexts and *discards* the gain — exactly the
+        wrong shape. Don't build it.
+      - **The real win is adaptive (table-free) order-1.** Full order-1 entropy is
+        444KB vs order-0's 619KB — a 28% cut on the atom stream (~0.8% end-to-end) —
+        but ONLY if no tables ship. Needs encoder+decoder to learn per-context counts as
+        they go: an arbitrary-total rANS (or small adaptive range/binary coder) plus
+        forward-simulate-then-reverse-encode. More code, but it's the only version that
+        captures the 0.256 number. Deferred as complex but it's the right target.
       - Neighbor palettes overlap heavily; delta-coding each entry against a reference
         (prev entry / common base set) is another untried angle.
 - [ ] **Slim the per-snapshot container framing for the v9/datatype-10 path.** We own
@@ -59,12 +70,27 @@ Key facts:
       datatype-0 SingleValue (3 bytes) instead of full datatype-10 snapshots. Note zstd
       already dedupes most of this (~0.45MB post-zstd), so confirm the win survives the
       zstd pass before investing.
-- [ ] **Model structured features in the block stream (94%, the dominant + hardest).**
-      The ~96.6k unique ANS payloads are the entropy floor. Ore bodies, tree
-      logs/leaves, and other features create predictable residual structure the current
-      w/n/d + mode predictor misses. Explore context that distinguishes homogeneous
-      bulk (stone/deepslate) from feature regions, or feature-specific predictors.
-      Incremental — this is where past wins came from.
+- [~] **Model structured features in the block stream (94%, the dominant + hardest).**
+      Measured the ideal-bit breakdown of the block stream (`resbits` instrumentation,
+      `-percent 2`, ~17.2MB total): **mismatch flag 49%**, match flag 25%, tail residual
+      (value not a causal candidate) 19%, candidate-hit residual 7%. So the **binary
+      match coder is 74%** of the block stream and the residual coder — where past wins
+      came from — is only 26%. The lever is the match/no-match decision, not residual
+      symbols.
+      - [x] **Mismatch-clustering match context — DONE (0.5087 -> 0.5051 at -percent 5).**
+            Added a 2-level context bit to the match coder: whether any of the three
+            causal in-section neighbors was itself a mismatch (`clusterCtx`,
+            reconstructible on decode). Mismatches cluster (ore veins, foliage, surfaces)
+            so f0 is much higher there. **Crucial:** a fresh cluster context must be
+            seeded with a high-mismatch prior (`initMatchPriors`, cluster=1 → n0=3,n1=9
+            ~25% vs bulk n0=1,n1=16 ~6%) or the per-section warmup penalty makes it
+            *regress*. Without the prior the same split lost ~0.5%. A finer 4-level count
+            also regressed (contexts too sparse to warm up in 4096 voxels).
+      - Still open: the 19% tail (6.46M values not among the 6 causal neighbors, 4.11
+        b/ea). Extending the causal candidate set (sub-block DC, 2-below, second ring)
+        would convert tail→cand-hit (~0.4 b/ea) but dilutes the cand profile — untested.
+      - Still open: raise the predictor's match rate (currently 92.11%) with new modes
+        or feature-specific predictors; every avoided mismatch saves ~2.3b flag + residual.
 - [ ] **Biome modeling (1.5% / 310KB).** Biomes pass through as raw snapshots; zstd-1
       already gets 0.049, so ROI is low, but a small 4×4×4 predictor could help.
 

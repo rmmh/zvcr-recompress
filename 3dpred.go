@@ -25,6 +25,48 @@ const (
 	NUM_MODES
 )
 
+// matchCtxCount is the number of binary-match-coder contexts: the 24 base
+// contexts (agreement×solidCtx from classifyContextAdaptive) times a 2-level
+// "mismatch clustering" signal (whether any of the three causal in-section
+// neighbors was itself a mismatch). Mismatches cluster spatially (ore veins,
+// foliage, structure surfaces), so this sharpens the mismatch probability — the
+// single largest cost in the block stream. A finer 4-level count regressed: the
+// extra contexts don't warm up within a section's 4096 voxels. The 2-level
+// split only pays off paired with initMatchPriors.
+const matchCtxCount = 24 * 2
+
+// clusterCtx reports whether any of the three causal in-section neighbors
+// (west, north, down) of voxel idx was a mismatch. Boundary neighbors that fall
+// outside the 16³ section contribute 0 (their mismatch state is unavailable to
+// the decoder). The result is fully reconstructible on decode.
+func clusterCtx(idx int, mismatchAt *[4096]bool) int {
+	x := idx & 15
+	z := (idx >> 4) & 15
+	y := idx >> 8
+	if (x > 0 && mismatchAt[idx-1]) ||
+		(z > 0 && mismatchAt[idx-16]) ||
+		(y > 0 && mismatchAt[idx-256]) {
+		return 1
+	}
+	return 0
+}
+
+// initMatchPriors seeds the binary-match-coder counts. Base (cluster=0, even
+// index) contexts get the bulk prior (~6% mismatch); cluster=1 (odd index)
+// contexts — voxels next to a mismatch — get a prior reflecting their much
+// higher mismatch rate, so they don't pay a warmup penalty before adapting.
+func initMatchPriors(n0, n1 []uint32) {
+	for i := range n0 {
+		if i&1 == 1 {
+			n0[i] = 3
+			n1[i] = 9
+		} else {
+			n0[i] = 1
+			n1[i] = 16
+		}
+	}
+}
+
 var (
 	pred3dModeCounts    [NUM_MODES]int
 	pred3dVoxelMatch    int
@@ -1001,18 +1043,16 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		}
 	}
 
-	n0 := make([]uint32, 24)
-	n1 := make([]uint32, 24)
-	for i := range n0 {
-		n0[i] = 1
-		n1[i] = 16
-	}
+	n0 := make([]uint32, matchCtxCount)
+	n1 := make([]uint32, matchCtxCount)
+	initMatchPriors(n0, n1)
 
 	var voxelF0 [4096]uint32
 	var voxelMatch [4096]bool
 	var voxelMapped [4096]uint16
 	var voxelAgr [4096]uint8
 	var voxelNCand [4096]uint8
+	var mismatchAt [4096]bool
 	voxelCount := 0
 	residualCounts := make([]uint32, K)
 
@@ -1021,16 +1061,19 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		for _, idx := range subBlockIdxs[sb] {
 			actual := blocks[idx]
 			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
-			ctx := ctxArray[idx]
+			base := ctxArray[idx]
+			ctx := base*2 + clusterCtx(idx, &mismatchAt)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
 			voxelF0[voxelCount] = f0
 
 			if actual == pred {
 				voxelMatch[voxelCount] = true
+				mismatchAt[idx] = false
 				n1[ctx]++
 				pred3dVoxelMatch++
 			} else {
+				mismatchAt[idx] = true
 				n0[ctx]++
 				pred3dVoxelMismatch++
 				localActual := predValToLocal[actual]
@@ -1066,7 +1109,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 				}
 				mapped := mapResidualCand(localActual, localPred, &cands, nCand)
 				voxelMapped[voxelCount] = mapped
-				voxelAgr[voxelCount] = uint8(ctx / 8)
+				voxelAgr[voxelCount] = uint8(base / 8)
 				voxelNCand[voxelCount] = uint8(nCand)
 				residualCounts[mapped]++
 			}
@@ -1200,12 +1243,9 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 
 	br := &BitReader{buf: headerBytes}
 
-	n0 := make([]uint32, 24)
-	n1 := make([]uint32, 24)
-	for i := range n0 {
-		n0[i] = 1
-		n1[i] = 16
-	}
+	n0 := make([]uint32, matchCtxCount)
+	n1 := make([]uint32, matchCtxCount)
+	initMatchPriors(n0, n1)
 
 	// One residual freq/cum/slot table per (agreement, nCand) context.
 	var residualFreqsByCtx [3][7][]uint32
@@ -1262,6 +1302,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 	}
 
 	localReconstructed := make([]uint16, length)
+	var mismatchAt [4096]bool
 	for i, v := range palette {
 		valToLocal[v] = uint16(i)
 	}
@@ -1343,7 +1384,8 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 				dIsSolid = 1
 			}
 			solidCtx := (wIsSolid << 2) | (nIsSolid << 1) | dIsSolid
-			ctx := agreement*8 + solidCtx
+			base := agreement*8 + solidCtx
+			ctx := base*2 + clusterCtx(idx, &mismatchAt)
 			pred := predictMode(sbH.mode, sbH.dcVal, w, n, d, nw, dw, dn)
 
 			f0 := computeF0(n0[ctx], n1[ctx])
@@ -1355,10 +1397,12 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 				isMatch = 0
 				dec.Advance(0, f0)
 				n0[ctx]++
+				mismatchAt[idx] = true
 			} else {
 				isMatch = 1
 				dec.Advance(f0, f1)
 				n1[ctx]++
+				mismatchAt[idx] = false
 			}
 
 			if n0[ctx]+n1[ctx] > 128 {
@@ -1370,7 +1414,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			if isMatch == 1 {
 				val = pred
 			} else {
-				agr := ctx / 8
+				agr := base / 8
 				localPred := valToLocal[pred]
 				if localPred == 0xFFFF {
 					localPred = uint16(K)
