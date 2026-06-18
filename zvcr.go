@@ -500,6 +500,12 @@ type ZVRegion struct {
 	ProtocolVersion uint16 // only if version >= 3
 	PaletteTable    []PaletteEntry
 	Segments        [1024]Segment
+
+	// paletteIndex maps a palette's raw little-endian bytes to its index in
+	// PaletteTable, so findOrCreatePalette is O(1) instead of scanning the
+	// whole (potentially thousands-long) table per section. Built lazily and
+	// kept in sync with PaletteTable by findOrCreatePalette.
+	paletteIndex map[string]uint32
 }
 
 func DecodeZVRegion(data []byte) (*ZVRegion, error) {
@@ -760,8 +766,10 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		}
 		originalPaletteTable := zr.PaletteTable
 		zr.PaletteTable = nil
+		zr.paletteIndex = nil // rebuilt fresh for the encode palette table
 		defer func() {
 			zr.PaletteTable = originalPaletteTable
+			zr.paletteIndex = nil
 		}()
 
 		height := sectionCount * 16
@@ -1016,38 +1024,40 @@ func pack(unpacked []uint16, bits int, palette []uint16, direct bool) []uint64 {
 	return packedData
 }
 
+// paletteKey returns a string of a palette's little-endian bytes, usable as a
+// map key.
+func paletteKey(pal []uint16) string {
+	b := make([]byte, len(pal)*2)
+	for i, v := range pal {
+		b[i*2] = byte(v)
+		b[i*2+1] = byte(v >> 8)
+	}
+	return string(b)
+}
+
 func findOrCreatePalette(zr *ZVRegion, pal []uint16) uint32 {
-	for idx, entry := range zr.PaletteTable {
-		if entry.Length != uint16(len(pal)) {
-			continue
-		}
-		match := true
-		if entry.Length <= 256 {
-			for i, v := range entry.Atoms {
-				if v != pal[i] {
-					match = false
-					break
-				}
+	// Build the index lazily from any pre-existing entries (e.g. a palette
+	// table loaded during decode) the first time it is needed.
+	if zr.paletteIndex == nil {
+		zr.paletteIndex = make(map[string]uint32, len(zr.PaletteTable)+64)
+		for idx, entry := range zr.PaletteTable {
+			var key string
+			if entry.Length > 256 && len(entry.RawBytes) > 0 {
+				key = string(entry.RawBytes)
+			} else {
+				key = paletteKey(entry.Atoms)
 			}
-		} else {
-			// Compare raw bytes or atoms
-			for i := 0; i < len(pal); i++ {
-				var val uint16
-				if len(entry.RawBytes) >= (i+1)*2 {
-					val = binary.LittleEndian.Uint16(entry.RawBytes[i*2 : (i+1)*2])
-				} else if i < len(entry.Atoms) {
-					val = entry.Atoms[i]
-				}
-				if val != pal[i] {
-					match = false
-					break
-				}
+			if _, ok := zr.paletteIndex[key]; !ok {
+				zr.paletteIndex[key] = uint32(idx)
 			}
-		}
-		if match {
-			return uint32(idx)
 		}
 	}
+
+	key := paletteKey(pal)
+	if idx, ok := zr.paletteIndex[key]; ok {
+		return idx
+	}
+
 	var raw []byte
 	if len(pal) > 256 {
 		raw = make([]byte, len(pal)*2)
@@ -1060,7 +1070,9 @@ func findOrCreatePalette(zr *ZVRegion, pal []uint16) uint32 {
 		Atoms:    pal,
 		RawBytes: raw,
 	})
-	return uint32(len(zr.PaletteTable) - 1)
+	idx := uint32(len(zr.PaletteTable) - 1)
+	zr.paletteIndex[key] = idx
+	return idx
 }
 
 func PackSnapshot(blocks []uint16, zr *ZVRegion) Snapshot {
