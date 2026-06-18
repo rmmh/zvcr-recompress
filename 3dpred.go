@@ -10,6 +10,7 @@ import (
 )
 
 var ResidualPowerExponent = 2.4
+
 const (
 	MODE_DC = iota
 	MODE_WEST
@@ -33,7 +34,7 @@ var (
 )
 
 func init() {
-	for sb := 0; sb < 8; sb++ {
+	for sb := range 8 {
 		sbY := (sb >> 2) & 1
 		sbZ := (sb >> 1) & 1
 		sbX := sb & 1
@@ -43,11 +44,11 @@ func init() {
 		y0 := sbY * 8
 
 		i := 0
-		for dy := 0; dy < 8; dy++ {
+		for dy := range 8 {
 			y := y0 + dy
-			for dz := 0; dz < 8; dz++ {
+			for dz := range 8 {
 				z := z0 + dz
-				for dx := 0; dx < 8; dx++ {
+				for dx := range 8 {
 					x := x0 + dx
 					subBlockIndices[sb][i] = y*256 + z*16 + x
 					i++
@@ -179,8 +180,8 @@ var (
 )
 
 func init() {
-	for a := 0; a < 3; a++ {
-		for nc := 0; nc < 7; nc++ {
+	for a := range 3 {
+		for nc := range 7 {
 			residualFreqsCache[a][nc] = map[int][]uint32{}
 			residualSlotCache[a][nc] = map[int][]uint16{}
 		}
@@ -199,7 +200,7 @@ func getResidualSlotTable(agr, nCand, K int, residualCum []uint32) []uint16 {
 	residualSlotCacheMu.Unlock()
 
 	table := make([]uint16, ANS_M)
-	for sym := 0; sym < K; sym++ {
+	for sym := range K {
 		for s := residualCum[sym]; s < residualCum[sym+1]; s++ {
 			table[s] = uint16(sym)
 		}
@@ -238,12 +239,12 @@ func computeResidualFreqs(agr, nCand, K int) []uint32 {
 	}
 
 	sum := 0.0
-	for i := 0; i < K; i++ {
+	for i := range K {
 		sum += residualProfile(agr, nCand, i)
 	}
 
 	actualSum := uint32(0)
-	for i := 0; i < K; i++ {
+	for i := range K {
 		w := residualProfile(agr, nCand, i)
 		val := uint32((w / sum) * float64(ANS_M-uint32(K)))
 		freqs[i] = val + 1
@@ -484,18 +485,18 @@ func unmapResidual(mapped, pred uint16) uint16 {
 // equal the first causal candidate, this maps the most likely values onto the
 // lowest, highest-probability symbols. localPred is K when pred is not in palette.
 func mapResidualCand(localActual, localPred uint16, cands *[6]uint16, nCand int) uint16 {
-	for j := 0; j < nCand; j++ {
+	for j := range nCand {
 		if cands[j] == localActual {
 			return uint16(j)
 		}
 	}
 	extra := uint16(0)
-	for i := uint16(0); i < localActual; i++ {
+	for i := range localActual {
 		if i == localPred {
 			continue
 		}
 		isCand := false
-		for j := 0; j < nCand; j++ {
+		for j := range nCand {
 			if cands[j] == i {
 				isCand = true
 				break
@@ -519,7 +520,7 @@ func unmapResidualCand(symbol, localPred uint16, cands *[6]uint16, nCand int) ui
 			continue
 		}
 		isCand := false
-		for j := 0; j < nCand; j++ {
+		for j := range nCand {
 			if cands[j] == i {
 				isCand = true
 				break
@@ -560,7 +561,7 @@ func findBestDC(localIndices []uint16, subBlockIndices []int, dcCounts []int) ui
 func packBytesToUint64(b []byte) []uint64 {
 	n := (len(b) + 7) / 8
 	res := make([]uint64, n)
-	for i := 0; i < len(b); i++ {
+	for i := range b {
 		res[i/8] |= uint64(b[i]) << (8 * (i % 8))
 	}
 	return res
@@ -569,7 +570,7 @@ func packBytesToUint64(b []byte) []uint64 {
 // unpackBytesFromUint64 unpacks a uint64 slice to a byte slice of target length.
 func unpackBytesFromUint64(pd []uint64, byteLen int) []byte {
 	res := make([]byte, byteLen)
-	for i := 0; i < byteLen; i++ {
+	for i := range byteLen {
 		res[i] = byte((pd[i/8] >> (8 * (i % 8))) & 0xff)
 	}
 	return res
@@ -688,10 +689,10 @@ func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int
 	// West face: x = baseX-1, over the section's y,z extent.
 	if baseX > 0 {
 		rx := baseX - 1
-		for dy := 0; dy < 16; dy++ {
+		for dy := range 16 {
 			ry := baseY + dy
 			base := ry*262144 + baseZ*512 + rx
-			for dz := 0; dz < 16; dz++ {
+			for dz := range 16 {
 				if reconstructedRegion[base+dz*512] != 0 {
 					return false
 				}
@@ -701,10 +702,10 @@ func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int
 	// North face: z = baseZ-1, over the section's x,y extent.
 	if baseZ > 0 {
 		rz := baseZ - 1
-		for dy := 0; dy < 16; dy++ {
+		for dy := range 16 {
 			ry := baseY + dy
 			base := ry*262144 + rz*512 + baseX
-			for dx := 0; dx < 16; dx++ {
+			for dx := range 16 {
 				if reconstructedRegion[base+dx] != 0 {
 					return false
 				}
@@ -714,10 +715,10 @@ func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int
 	// Down face: y = baseY-1, over the section's x,z extent.
 	if baseY > 0 {
 		ry := baseY - 1
-		for dz := 0; dz < 16; dz++ {
+		for dz := range 16 {
 			rz := baseZ + dz
 			base := ry*262144 + rz*512 + baseX
-			for dx := 0; dx < 16; dx++ {
+			for dx := range 16 {
 				if reconstructedRegion[base+dx] != 0 {
 					return false
 				}
@@ -758,9 +759,9 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	// a local-palette-index view of the section so DC selection can use a small,
 	// cache-hot count array instead of indexing a 65536-entry table by raw value.
 	var localBlocks [4096]uint16
-	for y := 0; y < 16; y++ {
-		for z := 0; z < 16; z++ {
-			for x := 0; x < 16; x++ {
+	for y := range 16 {
+		for z := range 16 {
+			for x := range 16 {
 				idx := y*256 + z*16 + x
 				val := blocks[idx]
 				localBlocks[idx] = predValToLocal[val]
@@ -779,11 +780,11 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	baseY := secIdx * 16
 	baseZ := cz * 16
 
-	for y := 0; y < 16; y++ {
+	for y := range 16 {
 		ry := baseY + y
-		for z := 0; z < 16; z++ {
+		for z := range 16 {
 			rz := baseZ + z
-			for x := 0; x < 16; x++ {
+			for x := range 16 {
 				idx := y*256 + z*16 + x
 
 				// Interior neighbors live in the contiguous blocks[] array
@@ -851,7 +852,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	subBlockIdxs := make([][]int, 8)
 	var predDCVals [8]uint16
 	lastDC := uint16(0)
-	for sb := 0; sb < 8; sb++ {
+	for sb := range 8 {
 		subBlockIdxs[sb] = getSubBlockIndices(sb)
 		dcVal := unique[findBestDC(localBlocks[:], subBlockIdxs[sb], dcCounts)]
 
@@ -1015,7 +1016,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	voxelCount := 0
 	residualCounts := make([]uint32, K)
 
-	for sb := 0; sb < 8; sb++ {
+	for sb := range 8 {
 		sbH := subBlocks[sb]
 		for _, idx := range subBlockIdxs[sb] {
 			actual := blocks[idx]
@@ -1081,8 +1082,8 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	// One residual freq/cum table per (agreement, nCand) context.
 	var residualFreqsByCtx [3][7][]uint32
 	var residualCumByCtx [3][7][]uint32
-	for a := 0; a < 3; a++ {
-		for nc := 0; nc < 7; nc++ {
+	for a := range 3 {
+		for nc := range 7 {
 			residualFreqsByCtx[a][nc] = GetResidualFreqs(a, nc, K)
 			residualCumByCtx[a][nc] = BuildCumFreqs(residualFreqsByCtx[a][nc])
 		}
@@ -1123,7 +1124,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	ansBytes := enc.Flush()
 
 	bw := &BitWriter{}
-	for sb := 0; sb < 8; sb++ {
+	for sb := range 8 {
 		sbH := subBlocks[sb]
 		writeMode(bw, sbH.mode)
 	}
@@ -1210,8 +1211,8 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 	var residualFreqsByCtx [3][7][]uint32
 	var residualCumByCtx [3][7][]uint32
 	var residualSlot2SymByCtx [3][7][]uint16
-	for a := 0; a < 3; a++ {
-		for nc := 0; nc < 7; nc++ {
+	for a := range 3 {
+		for nc := range 7 {
 			residualFreqsByCtx[a][nc] = GetResidualFreqs(a, nc, K)
 			residualCumByCtx[a][nc] = BuildCumFreqs(residualFreqsByCtx[a][nc])
 			residualSlot2SymByCtx[a][nc] = getResidualSlotTable(a, nc, K, residualCumByCtx[a][nc])
@@ -1223,7 +1224,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 		dcVal uint16
 	}
 	subBlocks := make([]subBlockHeader, 8)
-	for sb := 0; sb < 8; sb++ {
+	for sb := range 8 {
 		mode := readMode(br)
 		subBlocks[sb] = subBlockHeader{mode: mode}
 	}
@@ -1237,13 +1238,13 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 	dcCum := BuildCumFreqs(dcFreqs)
 	lastDC := uint16(0)
 
-	for sb := 0; sb < 8; sb++ {
+	for sb := range 8 {
 		if subBlocks[sb].mode == MODE_DC {
 			var localDC uint16
 			if K > 1 {
 				resSlot := dec.GetCurrentFreq()
 				var mappedDC uint16
-				for sym := 0; sym < K; sym++ {
+				for sym := range K {
 					if resSlot >= dcCum[sym] && resSlot < dcCum[sym+1] {
 						mappedDC = uint16(sym)
 						dec.Advance(dcCum[sym], dcFreqs[sym])
@@ -1265,7 +1266,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 		valToLocal[v] = uint16(i)
 	}
 
-	for sb := 0; sb < 8; sb++ {
+	for sb := range 8 {
 		sbH := subBlocks[sb]
 		idxs := getSubBlockIndices(sb)
 

@@ -143,7 +143,7 @@ func NormalizeCounts(counts []uint32) []uint32 {
 			}
 		}
 		// Assign 1 to the top ANS_M symbols
-		for i := 0; i < ANS_M; i++ {
+		for i := range ANS_M {
 			normalized[temp[i].idx] = 1
 		}
 		return normalized
@@ -156,7 +156,7 @@ func NormalizeCounts(counts []uint32) []uint32 {
 			continue
 		}
 		// Scale proportionally, ensure at least 1
-		val := uint32((uint64(c) * uint64(ANS_M - uint32(active))) / total)
+		val := uint32((uint64(c) * uint64(ANS_M-uint32(active))) / total)
 		normalized[idx] = val + 1
 		sum += normalized[idx]
 	}

@@ -14,10 +14,10 @@ func TestANSBasic(t *testing.T) {
 	// Generate random symbols based on frequencies
 	var symbols []uint32
 	r := rand.New(rand.NewSource(42))
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		slot := uint32(r.Intn(ANS_M))
 		// find symbol
-		for sym := 0; sym < len(freqs); sym++ {
+		for sym := range freqs {
 			if slot >= cumFreqs[sym] && slot < cumFreqs[sym+1] {
 				symbols = append(symbols, uint32(sym))
 				break
@@ -46,7 +46,7 @@ func TestANSBasic(t *testing.T) {
 		slot := dec.GetCurrentFreq()
 		var decoded uint32
 		found := false
-		for sym := 0; sym < len(freqs); sym++ {
+		for sym := range freqs {
 			if slot >= cumFreqs[sym] && slot < cumFreqs[sym+1] {
 				decoded = uint32(sym)
 				dec.Advance(cumFreqs[sym], freqs[sym])
@@ -70,9 +70,9 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 
 	// Create some patterns (e.g. layers, slopes, noise)
 	r := rand.New(rand.NewSource(9876))
-	for y := 0; y < height; y++ {
-		for z := 0; z < 512; z++ {
-			for x := 0; x < 512; x++ {
+	for y := range height {
+		for z := range 512 {
+			for x := range 512 {
 				idx := y*262144 + z*512 + x
 				if y < 4 {
 					blocks[idx] = 1 // stone
@@ -108,15 +108,15 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 	var predValToLocal [65536]uint16
 
 	// Encode all segments sequentially
-	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+	for segmentIdx := range 1024 {
 		cx := segmentIdx / 32
 		cz := segmentIdx % 32
 
 		// Extract section blocks
 		secBlocks := make([]uint16, 4096)
-		for y := 0; y < 16; y++ {
-			for z := 0; z < 16; z++ {
-				for x := 0; x < 16; x++ {
+		for y := range 16 {
+			for z := range 16 {
+				for x := range 16 {
 					rx := cx*16 + x
 					ry := y
 					rz := cz*16 + z
@@ -135,7 +135,7 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 	for i := range decValToLocal {
 		decValToLocal[i] = 0xFFFF
 	}
-	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+	for segmentIdx := range 1024 {
 		cx := segmentIdx / 32
 		cz := segmentIdx % 32
 		snap := snapshots[segmentIdx]
@@ -146,9 +146,9 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 		}
 
 		// Verify decoded section matches original blocks
-		for y := 0; y < 16; y++ {
-			for z := 0; z < 16; z++ {
-				for x := 0; x < 16; x++ {
+		for y := range 16 {
+			for z := range 16 {
+				for x := range 16 {
 					rx := cx*16 + x
 					ry := y
 					rz := cz*16 + z
@@ -168,9 +168,9 @@ func BenchmarkRegion3DPred(b *testing.B) {
 	height := 16
 	blocks := make([]uint16, 512*height*512)
 	r := rand.New(rand.NewSource(9876))
-	for y := 0; y < height; y++ {
-		for z := 0; z < 512; z++ {
-			for x := 0; x < 512; x++ {
+	for y := range height {
+		for z := range 512 {
+			for x := range 512 {
 				idx := y*262144 + z*512 + x
 				if y < 4 {
 					blocks[idx] = 1
@@ -202,13 +202,13 @@ func BenchmarkRegion3DPred(b *testing.B) {
 	var predValToLocal [65536]uint16
 
 	sections := make([][]uint16, 1024)
-	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+	for segmentIdx := range 1024 {
 		cx := segmentIdx / 32
 		cz := segmentIdx % 32
 		secBlocks := make([]uint16, 4096)
-		for y := 0; y < 16; y++ {
-			for z := 0; z < 16; z++ {
-				for x := 0; x < 16; x++ {
+		for y := range 16 {
+			for z := range 16 {
+				for x := range 16 {
 					rx := cx*16 + x
 					ry := y
 					rz := cz*16 + z
@@ -224,7 +224,7 @@ func BenchmarkRegion3DPred(b *testing.B) {
 		for j := range reconstructedRegion {
 			reconstructedRegion[j] = 0
 		}
-		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+		for segmentIdx := range 1024 {
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
 			_ = EncodeSection3DPredRegion(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
@@ -236,9 +236,9 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 	height := 16
 	blocks := make([]uint16, 512*height*512)
 	r := rand.New(rand.NewSource(9876))
-	for y := 0; y < height; y++ {
-		for z := 0; z < 512; z++ {
-			for x := 0; x < 512; x++ {
+	for y := range height {
+		for z := range 512 {
+			for x := range 512 {
 				idx := y*262144 + z*512 + x
 				if y < 4 {
 					blocks[idx] = 1
@@ -270,13 +270,13 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 	var predValToLocal [65536]uint16
 
 	snapshots := make([]Snapshot, 1024)
-	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+	for segmentIdx := range 1024 {
 		cx := segmentIdx / 32
 		cz := segmentIdx % 32
 		secBlocks := make([]uint16, 4096)
-		for y := 0; y < 16; y++ {
-			for z := 0; z < 16; z++ {
-				for x := 0; x < 16; x++ {
+		for y := range 16 {
+			for z := range 16 {
+				for x := range 16 {
 					rx := cx*16 + x
 					ry := y
 					rz := cz*16 + z
@@ -298,7 +298,7 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 		for j := range decodedRegion {
 			decodedRegion[j] = 0
 		}
-		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+		for segmentIdx := range 1024 {
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
 			_, _ = DecodeSection3DPredRegion(snapshots[segmentIdx], zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height, &decValToLocal)
