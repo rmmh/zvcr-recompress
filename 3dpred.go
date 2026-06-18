@@ -509,11 +509,16 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		predValToLocal[v] = uint16(i)
 	}
 
-	// Copy current section blocks to reconstructedRegion at the start
+	// Copy current section blocks to reconstructedRegion at the start, and build
+	// a local-palette-index view of the section so DC selection can use a small,
+	// cache-hot count array instead of indexing a 65536-entry table by raw value.
+	var localBlocks [4096]uint16
 	for y := 0; y < 16; y++ {
 		for z := 0; z < 16; z++ {
 			for x := 0; x < 16; x++ {
-				val := blocks[y*256+z*16+x]
+				idx := y*256 + z*16 + x
+				val := blocks[idx]
+				localBlocks[idx] = predValToLocal[val]
 				rx := cx*16 + x
 				ry := secIdx*16 + y
 				rz := cz*16 + z
@@ -563,7 +568,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	lastDC := uint16(0)
 	for sb := 0; sb < 8; sb++ {
 		subBlockIdxs[sb] = getSubBlockIndices(sb)
-		dcVal := findBestDC(blocks, subBlockIdxs[sb], dcCounts)
+		dcVal := unique[findBestDC(localBlocks[:], subBlockIdxs[sb], dcCounts)]
 
 		var bestMode int
 		bestMatches := -1
@@ -718,6 +723,8 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 	}
 
 	var voxelF0 [4096]uint32
+	var voxelMatch [4096]bool
+	var voxelMapped [4096]uint16
 	voxelCount := 0
 	residualCounts := make([]uint32, K)
 
@@ -735,9 +742,9 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 				f0 = ANS_M - 1
 			}
 			voxelF0[voxelCount] = f0
-			voxelCount++
 
 			if actual == pred {
+				voxelMatch[voxelCount] = true
 				n1[ctx]++
 				pred3dVoxelMatch++
 			} else {
@@ -751,8 +758,10 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 					localPred = uint16(K)
 				}
 				mapped := mapResidual(localActual, localPred)
+				voxelMapped[voxelCount] = mapped
 				residualCounts[mapped]++
 			}
+			voxelCount++
 
 			if n0[ctx]+n1[ctx] > 128 {
 				n0[ctx] = (n0[ctx] + 1) >> 1
@@ -766,34 +775,16 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 
 	enc := NewRANSEncoder()
 
-	voxelCount = 4095
-	for sb := 7; sb >= 0; sb-- {
-		sbH := subBlocks[sb]
-		idxs := subBlockIdxs[sb]
-
-		for i := len(idxs) - 1; i >= 0; i-- {
-			idx := idxs[i]
-			actual := blocks[idx]
-			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
-
-			f0 := voxelF0[voxelCount]
-			voxelCount--
-			f1 := ANS_M - f0
-
-			if actual == pred {
-				enc.EncodeSymbol(f0, f1)
-			} else {
-				localActual := predValToLocal[actual]
-				var localPred uint16
-				if predSeen[pred] {
-					localPred = predValToLocal[pred]
-				} else {
-					localPred = uint16(K)
-				}
-				mapped := mapResidual(localActual, localPred)
-				enc.EncodeSymbol(residualCum[mapped], residualFreqs[mapped])
-				enc.EncodeSymbol(0, f0)
-			}
+	// Encode pass: reverse order, pure ANS using values cached above. No
+	// prediction is recomputed here.
+	for voxelCount = 4095; voxelCount >= 0; voxelCount-- {
+		f0 := voxelF0[voxelCount]
+		if voxelMatch[voxelCount] {
+			enc.EncodeSymbol(f0, ANS_M-f0)
+		} else {
+			mapped := voxelMapped[voxelCount]
+			enc.EncodeSymbol(residualCum[mapped], residualFreqs[mapped])
+			enc.EncodeSymbol(0, f0)
 		}
 	}
 
