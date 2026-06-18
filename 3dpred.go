@@ -9,7 +9,7 @@ import (
 	"sync"
 )
 
-var ResidualPowerExponent = 1.6
+var ResidualPowerExponent = 2.4
 const (
 	MODE_DC = iota
 	MODE_WEST
@@ -144,6 +144,27 @@ func GetParametricResidualFreqs(K int, p float64) []uint32 {
 	return freqs
 }
 
+// residualProfileHead holds the empirically measured probability of each mapped
+// residual symbol index under the causal-candidate remap. Symbol 0 (~76%) is the
+// first causal candidate; the curve has a steep head and a roughly geometric tail
+// (per-step ratio ~0.755), which a single power law cannot fit well. Indices beyond
+// the head are extrapolated geometrically in residualProfile.
+var residualProfileHead = [...]float64{
+	0.76191, 0.11609, 0.03728, 0.02001, 0.01516, 0.01236, 0.00956, 0.00696,
+	0.00507, 0.00378, 0.00285, 0.00215, 0.00164, 0.00124, 0.00095, 0.00072,
+	0.00055, 0.00041, 0.00031, 0.00024, 0.00018, 0.00014, 0.00011, 0.00008,
+}
+
+const residualTailRatio = 0.755
+
+func residualProfile(i int) float64 {
+	last := len(residualProfileHead) - 1
+	if i <= last {
+		return residualProfileHead[i]
+	}
+	return residualProfileHead[last] * math.Pow(residualTailRatio, float64(i-last))
+}
+
 func computeParametricResidualFreqs(K int, p float64) []uint32 {
 	freqs := make([]uint32, K)
 	if K == 0 {
@@ -156,12 +177,12 @@ func computeParametricResidualFreqs(K int, p float64) []uint32 {
 
 	sum := 0.0
 	for i := 0; i < K; i++ {
-		sum += 1.0 / math.Pow(float64(i+1), p)
+		sum += residualProfile(i)
 	}
 
 	actualSum := uint32(0)
 	for i := 0; i < K; i++ {
-		w := 1.0 / math.Pow(float64(i+1), p)
+		w := residualProfile(i)
 		val := uint32((w / sum) * float64(ANS_M-uint32(K)))
 		freqs[i] = val + 1
 		actualSum += freqs[i]
