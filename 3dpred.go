@@ -81,6 +81,15 @@ var clusterPriors = [clusterLevels][2]uint32{
 	{1, 1},
 }
 
+// matchCountCap is the n0+n1 ceiling that triggers halving. It sets the
+// adaptive counter's memory window: larger = slower adaptation, longer history.
+// Swept at -percent 5 (cap: ratio): 128:0.4915, 192:0.4907, 256:0.4903,
+// 384:0.4904, 512:0.4905 — 256 is the optimum. (Per-context learned priors were
+// tried alongside this — M2 — but the ceiling was only ~0.1% even with the priors
+// trained on the test data, because adaptation washes the prior out fast; slower
+// adaptation is the better lever, so priors stay cluster-level only.)
+const matchCountCap = 256
+
 // initMatchPriors seeds the binary-match-coder counts. The cluster level is the
 // lowest factor of the context index (ctx % clusterLevels), so seed by that.
 func initMatchPriors(n0, n1 []uint32) {
@@ -125,13 +134,13 @@ func init() {
 }
 
 // f0Table[n0][n1] holds the clamped match probability n0*ANS_M/(n0+n1) used by
-// the binary match coder. The adaptive counts are capped so n0+n1 <= 128, so a
-// small table replaces a per-voxel integer division.
-var f0Table [129][129]uint32
+// the binary match coder. The adaptive counts are capped so n0+n1 <= matchCountCap
+// (256), so a small table replaces a per-voxel integer division.
+var f0Table [matchCountCap + 1][matchCountCap + 1]uint32
 
 func init() {
-	for a := 0; a <= 128; a++ {
-		for b := 0; b <= 128; b++ {
+	for a := 0; a <= matchCountCap; a++ {
+		for b := 0; b <= matchCountCap; b++ {
 			if a+b == 0 {
 				continue
 			}
@@ -150,7 +159,7 @@ func init() {
 // using f0Table on the common path and falling back to division if the counts
 // ever exceed the table range.
 func computeF0(n0, n1 uint32) uint32 {
-	if n0 <= 128 && n1 <= 128 {
+	if n0 <= matchCountCap && n1 <= matchCountCap {
 		return f0Table[n0][n1]
 	}
 	f0 := (n0 * ANS_M) / (n0 + n1)
@@ -1175,7 +1184,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			}
 			voxelCount++
 
-			if n0[ctx]+n1[ctx] > 128 {
+			if n0[ctx]+n1[ctx] > matchCountCap {
 				n0[ctx] = (n0[ctx] + 1) >> 1
 				n1[ctx] = (n1[ctx] + 1) >> 1
 			}
@@ -1492,7 +1501,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 				mismatchAt[idx] = false
 			}
 
-			if n0[ctx]+n1[ctx] > 128 {
+			if n0[ctx]+n1[ctx] > matchCountCap {
 				n0[ctx] = (n0[ctx] + 1) >> 1
 				n1[ctx] = (n1[ctx] + 1) >> 1
 			}
