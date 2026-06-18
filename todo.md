@@ -63,13 +63,23 @@ Key facts:
         captures the 0.256 number. Deferred as complex but it's the right target.
       - Neighbor palettes overlap heavily; delta-coding each entry against a reference
         (prev entry / common base set) is another untried angle.
-- [ ] **Slim the per-snapshot container framing for the v9/datatype-10 path.** We own
-      both encoder and decoder here (roundtrip is block-level, not byte-level), so the
-      framing is ours to redesign: drop derivable fields (packedLength, deltaCount),
-      hoist the constant timestamp, and encode all-air / single-value sections as
-      datatype-0 SingleValue (3 bytes) instead of full datatype-10 snapshots. Note zstd
-      already dedupes most of this (~0.45MB post-zstd), so confirm the win survives the
-      zstd pass before investing.
+- [x] **Constant sections as bare palette refs — DONE (0.5051 -> 0.5047).** A section
+      whose palette has one entry is fully determined by that length-1 atom, so the
+      encoder now emits a datatype-10 snapshot with *empty* PackedData + the palette
+      index and skips the match/residual coder; the decoder fills from `palette[0]`.
+      The value lives only in the order-0 rANS palette stream instead of being re-stored
+      per section. (A datatype-0 SingleValue variant was tried first and *regressed*
+      0.5082 -> 0.5096 at -percent 2: storing the value inline broke zstd's cross-section
+      dedup of the identical constant-section payloads. Don't reintroduce SingleValue.)
+- [x] **Slim the per-snapshot container framing — TRIED, ratio-neutral, reverted.** Built
+      a compact v9 block-section framing dropping deltaCount(8, always 1), timestamp(8,
+      unused for block reconstruction), datatype byte(1, always 10) and the 8-byte
+      packedLength (shrunk to a u32 word count) — ~21 raw bytes/section, ~441 raw KB at
+      -percent 2. Post-zstd: **0.5076 -> 0.5075 at -percent 2, 0.5047 -> 0.5047 (no change)
+      at -percent 5.** Confirms the caveat below: every dropped field is low-entropy
+      (constant timestamp/deltaCount/datatype, RLE-friendly), so zstd was already crushing
+      it to ~nothing. Not worth the format complexity / loss of block timestamps. The bits
+      are in the ANS payload floor (~96.6k unique bitstreams), not the framing.
 - [~] **Model structured features in the block stream (94%, the dominant + hardest).**
       Measured the ideal-bit breakdown of the block stream (`resbits` instrumentation,
       `-percent 2`, ~17.2MB total): **mismatch flag 49%**, match flag 25%, tail residual
