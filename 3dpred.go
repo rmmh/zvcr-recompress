@@ -420,6 +420,68 @@ func PredictVoxelPrecalculated(mode int, dcVal uint16, idx int, wArray, nArray, 
 	return predictMode(mode, dcVal, wArray[idx], nArray[idx], dArray[idx], nwArray[idx], dwArray[idx], dnArray[idx])
 }
 
+// isAirSection reports whether every voxel in the section is air (0).
+func isAirSection(blocks []uint16) bool {
+	for _, v := range blocks {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// causalNeighborsAir reports whether the three causal neighbor planes that an
+// air section would read during prediction (the west, north and down faces just
+// outside the section) are entirely air. Out-of-region planes count as air,
+// matching getVoxelGlobal. When true, encoding the section is independent of its
+// position, so a cached snapshot can be reused.
+func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int) bool {
+	baseX := cx * 16
+	baseY := secIdx * 16
+	baseZ := cz * 16
+
+	// West face: x = baseX-1, over the section's y,z extent.
+	if baseX > 0 {
+		rx := baseX - 1
+		for dy := 0; dy < 16; dy++ {
+			ry := baseY + dy
+			base := ry*262144 + baseZ*512 + rx
+			for dz := 0; dz < 16; dz++ {
+				if reconstructedRegion[base+dz*512] != 0 {
+					return false
+				}
+			}
+		}
+	}
+	// North face: z = baseZ-1, over the section's x,y extent.
+	if baseZ > 0 {
+		rz := baseZ - 1
+		for dy := 0; dy < 16; dy++ {
+			ry := baseY + dy
+			base := ry*262144 + rz*512 + baseX
+			for dx := 0; dx < 16; dx++ {
+				if reconstructedRegion[base+dx] != 0 {
+					return false
+				}
+			}
+		}
+	}
+	// Down face: y = baseY-1, over the section's x,z extent.
+	if baseY > 0 {
+		ry := baseY - 1
+		for dz := 0; dz < 16; dz++ {
+			rz := baseZ + dz
+			base := ry*262144 + rz*512 + baseX
+			for dx := 0; dx < 16; dx++ {
+				if reconstructedRegion[base+dx] != 0 {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // EncodeSection3DPredRegion encodes a section with region-level causal checks.
 // predSeen, predCounts and predValToLocal are caller-provided scratch buffers
 // that must be fully zeroed on entry; the function restores that invariant

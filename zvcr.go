@@ -775,6 +775,13 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		var predCounts [65536]int
 		var predValToLocal [65536]uint16
 
+		// An all-air section whose causal (west/north/down) neighbor planes are
+		// also all air produces a position-independent snapshot: every voxel
+		// matches the air prediction in the same constant context. We compute
+		// that snapshot once and reuse it byte-for-byte, skipping the full
+		// 4096-voxel encode for the common empty-sky case with no ratio cost.
+		var emptyAirSnap *Snapshot
+
 		for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
 			seg := zr.Segments[segmentIndex]
 			if seg.HasSegment == 0 {
@@ -786,7 +793,18 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 			deltaSections := make([][]Snapshot, sectionCount)
 			for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
 				origSec := originalChunk[sectionIdx]
-				snap := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+				var snap Snapshot
+				if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, height, cx, cz, sectionIdx) {
+					// reconstructedRegion is zero-initialized and this section's
+					// cube has never been written, so it already holds air.
+					if emptyAirSnap == nil {
+						s := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+						emptyAirSnap = &s
+					}
+					snap = *emptyAirSnap
+				} else {
+					snap = EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+				}
 				deltaSections[sectionIdx] = []Snapshot{snap}
 			}
 			allDeltaSections[segmentIndex] = deltaSections
