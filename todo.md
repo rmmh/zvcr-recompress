@@ -1,8 +1,8 @@
 # TODO
 
-Ratio is at **0.5051** (geometric mean, `-percent 5`; was 0.5087 before the
-mismatch-clustering match-coder context). See `CLAUDE.md` for how to measure/verify
-any of these.
+Ratio is at **0.5023** (geometric mean, `-percent 5`; was 0.5047 before M1
+persisted the match counts across sections). See `CLAUDE.md` for how to
+measure/verify any of these.
 
 ## Where the bits go (measured `-percent 2`, each category zstd-1'd separately)
 
@@ -120,12 +120,17 @@ adapts, and (b) **persisting counts across sections** so warmup happens once per
 Idea **(M1) is the keystone** — it changes the cost/benefit of every other context idea.
 
 ### A. Make contexts warm up (attack the sparsity constraint)
-- [ ] **(M1) Persist `n0/n1` across sections in a region (keystone).** Carry the adaptive
-      counts forward instead of re-`initMatchPriors`-ing per section. Sections decode in a
-      fixed order so this is symmetric. The old "conflicts with the empty-air fast path"
-      objection (dead ends) **may now be void**: constant sections are bare palette refs
-      that never run the match coder on either side, so they no longer perturb the counts.
-      If this lands, *re-test every context idea below that previously regressed.*
+- [x] **(M1) Persist `n0/n1` across sections in a region — DONE (0.5047 -> 0.5023 at
+      -percent 5; 0.5076 -> 0.5051 at -percent 2).** The `n0/n1` count arrays are now
+      allocated + `initMatchPriors`-seeded once per region (in the encode/decode loops in
+      `zvcr.go`) and threaded through `EncodeSection3DPredRegion` /
+      `DecodeSection3DPredRegion` (nil = legacy per-section reset, used by the unit tests).
+      The empty-air fast-path objection was indeed void: constant (K==1) sections return
+      before touching the counts on both sides, and the empty-air decode fast path skips
+      the section entirely, so the counts are perturbed only by non-constant sections in
+      identical segment-major/section-minor order — bit-symmetric, verified lossless.
+      **Now re-test every context idea below that previously regressed (M6, M7, mode->216,
+      pred-air->48, finer cluster counts): warmup is no longer per-section.**
 - [ ] **(M2) Per-context learned priors.** `initMatchPriors` only has 2 distinct seeds
       (cluster parity). Measure empirical mismatch rate for all 48 contexts across the
       corpus and bake per-context priors. Cheap; helps warmup directly. Pairs with, or

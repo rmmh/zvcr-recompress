@@ -774,7 +774,11 @@ func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int
 // predSeen, predCounts and predValToLocal are caller-provided scratch buffers
 // that must be fully zeroed on entry; the function restores that invariant
 // before returning.
-func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, dcCounts []int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16) Snapshot {
+// matchN0/matchN1 hold the binary-match-coder adaptive counts. When non-nil they
+// persist across sections within a region (M1: counts warm up once per region
+// instead of resetting per section); when nil the function allocates and seeds a
+// fresh per-section pair (used by the unit tests, which encode one section).
+func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, dcCounts []int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, matchN0, matchN1 []uint32) Snapshot {
 	var unique []uint16
 	for _, v := range blocks {
 		if !predSeen[v] {
@@ -1072,9 +1076,12 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		}
 	}
 
-	n0 := make([]uint32, matchCtxCount)
-	n1 := make([]uint32, matchCtxCount)
-	initMatchPriors(n0, n1)
+	n0, n1 := matchN0, matchN1
+	if n0 == nil {
+		n0 = make([]uint32, matchCtxCount)
+		n1 = make([]uint32, matchCtxCount)
+		initMatchPriors(n0, n1)
+	}
 
 	var voxelF0 [4096]uint32
 	var voxelMatch [4096]bool
@@ -1230,7 +1237,9 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 // DecodeSection3DPredRegion decodes a section with region-level causal checks.
 // valToLocal is a caller-provided scratch buffer whose entries must all equal
 // 0xFFFF on entry; this function restores that invariant before returning.
-func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16) ([]uint16, error) {
+// matchN0/matchN1 carry the binary-match-coder counts across sections (M1),
+// mirroring EncodeSection3DPredRegion; nil means allocate a fresh per-section pair.
+func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16, matchN0, matchN1 []uint32) ([]uint16, error) {
 	if length != 4096 {
 		return nil, fmt.Errorf("invalid length for 3dpred decoder: %d", length)
 	}
@@ -1294,9 +1303,12 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 
 	br := &BitReader{buf: headerBytes}
 
-	n0 := make([]uint32, matchCtxCount)
-	n1 := make([]uint32, matchCtxCount)
-	initMatchPriors(n0, n1)
+	n0, n1 := matchN0, matchN1
+	if n0 == nil {
+		n0 = make([]uint32, matchCtxCount)
+		n1 = make([]uint32, matchCtxCount)
+		initMatchPriors(n0, n1)
+	}
 
 	// One residual freq/cum/slot table per (agreement, nCand) context.
 	var residualFreqsByCtx [3][7][]uint32

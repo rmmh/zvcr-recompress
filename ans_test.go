@@ -125,7 +125,7 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 			}
 		}
 
-		snap := EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+		snap := EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, nil, nil)
 		snapshots[segmentIdx] = snap
 	}
 
@@ -140,7 +140,7 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 		cz := segmentIdx % 32
 		snap := snapshots[segmentIdx]
 
-		unpacked, err := DecodeSection3DPredRegion(snap, zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height, &decValToLocal)
+		unpacked, err := DecodeSection3DPredRegion(snap, zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height, &decValToLocal, nil, nil)
 		if err != nil {
 			t.Fatalf("DecodeSection3DPredRegion failed at segment %d: %v", segmentIdx, err)
 		}
@@ -227,7 +227,7 @@ func BenchmarkRegion3DPred(b *testing.B) {
 		for segmentIdx := range 1024 {
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
-			_ = EncodeSection3DPredRegion(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+			_ = EncodeSection3DPredRegion(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, nil, nil)
 		}
 	}
 }
@@ -284,7 +284,7 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 				}
 			}
 		}
-		snapshots[segmentIdx] = EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+		snapshots[segmentIdx] = EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, nil, nil)
 	}
 
 	decodedRegion := make([]uint16, 512*height*512)
@@ -301,7 +301,7 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 		for segmentIdx := range 1024 {
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
-			_, _ = DecodeSection3DPredRegion(snapshots[segmentIdx], zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height, &decValToLocal)
+			_, _ = DecodeSection3DPredRegion(snapshots[segmentIdx], zr.PaletteTable, 4096, cx, cz, 0, decodedRegion, height, &decValToLocal, nil, nil)
 		}
 	}
 }

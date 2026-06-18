@@ -792,6 +792,14 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		var predCounts [65536]int
 		var predValToLocal [65536]uint16
 
+		// M1: persist the binary-match-coder adaptive counts across all sections
+		// in this region so each context warms up once per region instead of
+		// resetting every 4096 voxels. Constant (K==1) sections never touch these
+		// counts on either side, so encode/decode stay symmetric.
+		matchN0 := make([]uint32, matchCtxCount)
+		matchN1 := make([]uint32, matchCtxCount)
+		initMatchPriors(matchN0, matchN1)
+
 		// An all-air section whose causal (west/north/down) neighbor planes are
 		// also all air produces a position-independent snapshot: every voxel
 		// matches the air prediction in the same constant context. We compute
@@ -815,12 +823,12 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 					// reconstructedRegion is zero-initialized and this section's
 					// cube has never been written, so it already holds air.
 					if emptyAirSnap == nil {
-						s := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+						s := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, matchN0, matchN1)
 						emptyAirSnap = &s
 					}
 					snap = *emptyAirSnap
 				} else {
-					snap = EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
+					snap = EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, matchN0, matchN1)
 				}
 				deltaSections[sectionIdx] = []Snapshot{snap}
 			}
@@ -1016,7 +1024,7 @@ func allZeroU16(s []uint16) bool {
 	return true
 }
 
-func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16) ([]uint16, error) {
+func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16, matchN0, matchN1 []uint32) ([]uint16, error) {
 	if version >= 5 && snap.DataType == 0 {
 		res := make([]uint16, length)
 		for k := range res {
@@ -1025,7 +1033,7 @@ func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version ui
 		return res, nil
 	}
 
-	return DecodeSection3DPredRegion(snap, paletteTable, length, cx, cz, secIdx, reconstructedRegion, height, valToLocal)
+	return DecodeSection3DPredRegion(snap, paletteTable, length, cx, cz, secIdx, reconstructedRegion, height, valToLocal, matchN0, matchN1)
 }
 
 func pack(unpacked []uint16, bits int, palette []uint16, direct bool) []uint64 {
@@ -1192,6 +1200,12 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 			valToLocal[i] = 0xFFFF
 		}
 
+		// M1: persist the binary-match-coder counts across sections, mirroring the
+		// encoder. Constant sections and the empty-air fast path never touch these.
+		matchN0 := make([]uint32, matchCtxCount)
+		matchN1 := make([]uint32, matchCtxCount)
+		initMatchPriors(matchN0, matchN1)
+
 		// Empty-air fast path: most sections are empty sky encoded with a
 		// single shared snapshot that always decodes to all-air when the
 		// causal neighbors are air. Decode it once, then reuse the result for
@@ -1221,7 +1235,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 					continue
 				}
 
-				unpacked, err := UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal)
+				unpacked, err := UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal, matchN0, matchN1)
 				if err != nil {
 					return allBlocks, err
 				}
