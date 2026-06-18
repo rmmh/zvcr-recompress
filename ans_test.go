@@ -103,6 +103,9 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 	reconstructedRegion := make([]uint16, 512*height*512)
 
 	dcCounts := make([]int, 65536)
+	var predSeen [65536]bool
+	var predCounts [65536]int
+	var predValToLocal [65536]uint16
 
 	// Encode all segments sequentially
 	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
@@ -122,7 +125,7 @@ func TestRegion3DPredRoundtrip(t *testing.T) {
 			}
 		}
 
-		snap := EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts)
+		snap := EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
 		snapshots[segmentIdx] = snap
 	}
 
@@ -190,6 +193,9 @@ func BenchmarkRegion3DPred(b *testing.B) {
 
 	reconstructedRegion := make([]uint16, 512*height*512)
 	dcCounts := make([]int, 65536)
+	var predSeen [65536]bool
+	var predCounts [65536]int
+	var predValToLocal [65536]uint16
 
 	sections := make([][]uint16, 1024)
 	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
@@ -217,7 +223,7 @@ func BenchmarkRegion3DPred(b *testing.B) {
 		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
-			_ = EncodeSection3DPredRegion(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, height, dcCounts)
+			_ = EncodeSection3DPredRegion(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
 		}
 	}
 }
@@ -255,6 +261,9 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 
 	reconstructedRegion := make([]uint16, 512*height*512)
 	dcCounts := make([]int, 65536)
+	var predSeen [65536]bool
+	var predCounts [65536]int
+	var predValToLocal [65536]uint16
 
 	snapshots := make([]Snapshot, 1024)
 	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
@@ -271,7 +280,7 @@ func BenchmarkRegion3DDecode(b *testing.B) {
 				}
 			}
 		}
-		snapshots[segmentIdx] = EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts)
+		snapshots[segmentIdx] = EncodeSection3DPredRegion(secBlocks, zr, cx, cz, 0, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
 	}
 
 	decodedRegion := make([]uint16, 512*height*512)

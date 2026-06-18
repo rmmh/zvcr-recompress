@@ -768,6 +768,13 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		reconstructedRegion := make([]uint16, 512*height*512)
 		dcCounts := make([]int, 65536)
 
+		// Reusable scratch buffers for EncodeSection3DPredRegion. These are kept
+		// fully zeroed between calls (the encoder cleans up the entries it touches),
+		// so they can be shared instead of re-zeroing ~700KB per section.
+		var predSeen [65536]bool
+		var predCounts [65536]int
+		var predValToLocal [65536]uint16
+
 		for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
 			seg := zr.Segments[segmentIndex]
 			if seg.HasSegment == 0 {
@@ -779,7 +786,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 			deltaSections := make([][]Snapshot, sectionCount)
 			for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
 				origSec := originalChunk[sectionIdx]
-				snap := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts)
+				snap := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal)
 				deltaSections[sectionIdx] = []Snapshot{snap}
 			}
 			allDeltaSections[segmentIndex] = deltaSections

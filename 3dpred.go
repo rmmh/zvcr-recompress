@@ -421,11 +421,10 @@ func PredictVoxelPrecalculated(mode int, dcVal uint16, idx int, wArray, nArray, 
 }
 
 // EncodeSection3DPredRegion encodes a section with region-level causal checks.
-func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, dcCounts []int) Snapshot {
-	var predSeen [65536]bool
-	var predCounts [65536]int
-	var predValToLocal [65536]uint16
-
+// predSeen, predCounts and predValToLocal are caller-provided scratch buffers
+// that must be fully zeroed on entry; the function restores that invariant
+// before returning.
+func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, dcCounts []int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16) Snapshot {
 	var unique []uint16
 	for _, v := range blocks {
 		if !predSeen[v] {
