@@ -30,9 +30,9 @@ const (
 // Per-bit-role count-limited estimator parameters (A4). limit caps the counter
 // (sets the slow steady-state learning rate); delta sets the initial fast rate.
 const (
-	zeroLimit, zeroDelta = 48, 21
-	expLimit, expDelta   = 32, 4
-	mantLimit, mantDelta = 16, 4
+	zeroLimit, zeroDelta = 14, 5
+	expLimit, expDelta   = 8, 3
+	mantLimit, mantDelta = 8, 3
 )
 
 // bitChance is a count-limited adaptive binary probability (A4). p is P(bit==0)

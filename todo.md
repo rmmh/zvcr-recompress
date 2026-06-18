@@ -1,6 +1,6 @@
 # TODO
 
-Ratio is at **0.4843** (geometric mean, `-percent 5`), now produced by the
+Ratio is at **0.4689** (geometric mean, `-percent 5`), now produced by the
 **AnvilPacker-style rank codec (`anvil.go`), the default** as of the "anvil:
 ... now the default" commit (-legacy-pred selects the old path). It replaced the
 match-coder pipeline that the M1/M3/M4/M6 wins below tuned to 0.4903. Next anvil
@@ -268,10 +268,17 @@ richer context. Roughly in expected-value order:
       only W/D/N. Adding the 3 diagonals (nw/dw/dn) or the 2-back neighbors gives a
       sharper context (legacy used 6 neighbors + modes). Watch warmup/sparsity —
       pair with a bits re-sweep since the active-context count changes.
-- [ ] **(AN4) Per-role `(limit, delta)` sweep.** `zero{48,21}`, `exp{32,4}`,
-      `mant{16,4}` were taken straight from AnvilPacker (their probability scale,
-      not ours — ANS_M=4096). Re-sweep on our corpus; the rank-0 / context match
-      bit (`zeroCtx`, currently zero-role params) is the highest-value one to tune.
+- [x] **(AN4) Per-role `(limit, delta)` sweep — DONE (0.4843 -> 0.4689 at -percent 5;
+      0.4852 -> 0.4706 at -percent 2). Biggest single anvil win.** The AnvilPacker
+      defaults (`zero{48,21}`, `exp{32,4}`, `mant{16,4}`) were tuned for their
+      probability scale, not ours (ANS_M=4096) — far too slow to adapt. The lever is
+      the `zero` role (governs both the per-context match bit `zeroCtx` and every
+      integer's zero flag): swept limit/delta monotonically better as it got faster
+      — 48,21:0.4852 -> 32,12:0.4784 -> 24,8:0.4752 -> 16,6:0.4731 with a knee at
+      **14,5:0.4706** (8,3 overshoots to 0.4764). `exp` knee **8,3** (0.4710),
+      `mant` **8,3** (flat ~0.4714). Final `zero{14,5} exp{8,3} mant{8,3}`. Still
+      open: decouple `zeroCtx`'s params from the integer zero-flag role (currently
+      share `zero{}`) — they may want different rates.
 - [ ] **(AN5) Context-list cap + insertion policy.** Cap is 32 with append-at-end,
       freq-1 on first sight; symbols beyond the cap escape forever. Try a larger
       cap, or seed a new entry's freq above 1, or evict the coldest instead of
