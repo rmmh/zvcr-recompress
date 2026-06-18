@@ -1,6 +1,6 @@
 # TODO
 
-Ratio is at **0.4689** (geometric mean, `-percent 5`), now produced by the
+Ratio is at **0.4678** (geometric mean, `-percent 5`), now produced by the
 **AnvilPacker-style rank codec (`anvil.go`), the default** as of the "anvil:
 ... now the default" commit (-legacy-pred selects the old path). It replaced the
 match-coder pipeline that the M1/M3/M4/M6 wins below tuned to 0.4903. Next anvil
@@ -279,10 +279,13 @@ richer context. Roughly in expected-value order:
       `mant` **8,3** (flat ~0.4714). Final `zero{14,5} exp{8,3} mant{8,3}`. Still
       open: decouple `zeroCtx`'s params from the integer zero-flag role (currently
       share `zero{}`) — they may want different rates.
-- [ ] **(AN5) Context-list cap + insertion policy.** Cap is 32 with append-at-end,
-      freq-1 on first sight; symbols beyond the cap escape forever. Try a larger
-      cap, or seed a new entry's freq above 1, or evict the coldest instead of
-      refusing insertion.
+- [x] **(AN5) Context-list cap raised 32 -> 48 — DONE (0.4689 -> 0.4678 at -percent 5;
+      0.4706 -> 0.4696 at -percent 2).** Symbols beyond the cap escape forever (pay
+      escape + global rank), so a few extra slots keep moderately-frequent symbols
+      local. Sweep at -percent 2: 24:0.4721, 32:0.4706, 40-56 flat at ~0.4695-0.4696,
+      64:0.4698. Set to 48 (knee; also lifts anvilLenBuckets to 49). Still untried:
+      seeding a new entry's freq above 1, or evicting the coldest instead of refusing
+      insertion past the cap.
 - [ ] **(AN6) Re-confirm `anvilCtxBits` after AN1–AN3.** The knee at 18 was found
       with the current (W/D/N, agreement-only-rank) model; sharper contexts or a
       different neighbor set will move it. Cheap to re-sweep.

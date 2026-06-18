@@ -24,7 +24,7 @@ var anvilEnabled bool
 const (
 	anvilCtxBits    = 18
 	anvilCtxCount   = 1 << anvilCtxBits
-	anvilCtxListCap = 32 // max symbols kept per context list (escape beyond)
+	anvilCtxListCap = 48 // max symbols kept per context list (escape beyond)
 )
 
 // Per-bit-role count-limited estimator parameters (A4). limit caps the counter
