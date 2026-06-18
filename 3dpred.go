@@ -539,19 +539,59 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 		for z := 0; z < 16; z++ {
 			rz := baseZ + z
 			for x := 0; x < 16; x++ {
-				rx := baseX + x
 				idx := y*256 + z*16 + x
 
-				wVal := getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
-				nVal := getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
-				dVal := getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
+				// Interior neighbors live in the contiguous blocks[] array
+				// (which equals reconstructedRegion within this section); only
+				// the -x/-z/-y faces require strided global reads.
+				var wVal, nVal, dVal, nwVal, dwVal, dnVal uint16
+				if x > 0 && z > 0 && y > 0 {
+					wVal = blocks[idx-1]
+					nVal = blocks[idx-16]
+					dVal = blocks[idx-256]
+					nwVal = blocks[idx-17]
+					dwVal = blocks[idx-257]
+					dnVal = blocks[idx-272]
+				} else {
+					rx := baseX + x
+					if x > 0 {
+						wVal = blocks[idx-1]
+					} else {
+						wVal = getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
+					}
+					if z > 0 {
+						nVal = blocks[idx-16]
+					} else {
+						nVal = getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
+					}
+					if y > 0 {
+						dVal = blocks[idx-256]
+					} else {
+						dVal = getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
+					}
+					if x > 0 && z > 0 {
+						nwVal = blocks[idx-17]
+					} else {
+						nwVal = getVoxelGlobal(rx-1, ry, rz-1, height, reconstructedRegion)
+					}
+					if x > 0 && y > 0 {
+						dwVal = blocks[idx-257]
+					} else {
+						dwVal = getVoxelGlobal(rx-1, ry-1, rz, height, reconstructedRegion)
+					}
+					if y > 0 && z > 0 {
+						dnVal = blocks[idx-272]
+					} else {
+						dnVal = getVoxelGlobal(rx, ry-1, rz-1, height, reconstructedRegion)
+					}
+				}
 
 				wArray[idx] = wVal
 				nArray[idx] = nVal
 				dArray[idx] = dVal
-				nwArray[idx] = getVoxelGlobal(rx-1, ry, rz-1, height, reconstructedRegion)
-				dwArray[idx] = getVoxelGlobal(rx-1, ry-1, rz, height, reconstructedRegion)
-				dnArray[idx] = getVoxelGlobal(rx, ry-1, rz-1, height, reconstructedRegion)
+				nwArray[idx] = nwVal
+				dwArray[idx] = dwVal
+				dnArray[idx] = dnVal
 
 				ctxArray[idx] = classifyContextAdaptive(wVal, nVal, dVal)
 			}
