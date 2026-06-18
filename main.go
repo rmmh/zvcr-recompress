@@ -12,6 +12,7 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -28,12 +29,17 @@ func main() {
 	debugFlag := flag.String("debug", "", "comma-separated debug flags")
 	dumpFlag := flag.Bool("dump", false, "dump decoded file info and block statistics")
 	transcodeFlag := flag.Bool("transcode", false, "decode and re-encode/recompress, printing stats")
-	pred3DFlag := flag.Bool("pred3d", false, "use 3D-prediction and ANS format version 9")
+	pred3DFlag := flag.Bool("pred3d", false, "use the 3D context codec and ANS format version 9 (default: rank codec)")
 	verifyFlag := flag.Bool("verify", false, "verify roundtrip correctness")
 	zstdLevelFlag := flag.Int("zstd-level", 19, "zstd compression level (1-22)")
 	cpuprofile := flag.String("cpuprofile", "", "write cpu profile to file")
+	legacyPredFlag := flag.Bool("legacy-pred", false, "use the legacy predict+match+residual codec instead of the default rank codec")
+	benchFlag := flag.Bool("bench", false, "benchmark encode/decode block speeds separately")
 
 	flag.Parse()
+	// The AnvilPacker-style rank codec (anvil.go) is the default version-9 block
+	// codec; -legacy-pred selects the old predict+match+residual path.
+	anvilEnabled = *pred3DFlag && !*legacyPredFlag
 
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
@@ -128,7 +134,7 @@ func main() {
 	if *dumpFlag {
 		runDump(selectedFiles, *pred3DFlag, debugMap)
 	} else if *transcodeFlag {
-		runTranscode(selectedFiles, *pred3DFlag, *verifyFlag, debugMap, zstdLevel)
+		runTranscode(selectedFiles, *pred3DFlag, *verifyFlag, *benchFlag, debugMap, zstdLevel)
 	}
 }
 
@@ -280,7 +286,7 @@ func runDump(files []string, pred3d bool, debug map[string]bool) {
 	}
 }
 
-func runTranscode(files []string, pred3d bool, verify bool, debug map[string]bool, zstdLevel zstd.EncoderLevel) {
+func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug map[string]bool, zstdLevel zstd.EncoderLevel) {
 	pred3dModeCounts = [NUM_MODES]int{}
 	pred3dVoxelMatch = 0
 	pred3dVoxelMismatch = 0
@@ -288,6 +294,11 @@ func runTranscode(files []string, pred3d bool, verify bool, debug map[string]boo
 	var originalSizes []float64
 	var recompressedSizes []float64
 	var ratios []float64
+
+	// Block-codec speed accounting (only when -bench). Voxels counted from the
+	// re-encoded region's section count so encode and decode see the same work.
+	var benchEncTime, benchDecTime time.Duration
+	var benchVoxels int64
 
 	fmt.Printf("%-35s %-12s %-12s %-10s\n", "File", "Orig Size", "New Size", "Ratio")
 	fmt.Printf("-----------------------------------------------------------------------\n")
@@ -321,10 +332,37 @@ func runTranscode(files []string, pred3d bool, verify bool, debug map[string]boo
 			zvRegion.Version = 9
 		}
 
+		encStart := time.Now()
 		newDecompressed, err := EncodeZVRegion(zvRegion)
+		encDur := time.Since(encStart)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error encoding ZVRegion %q: %v\n", file, err)
 			continue
+		}
+
+		if bench {
+			zvRegionRec, derr := DecodeZVRegion(newDecompressed)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "Error decoding for bench: %v\n", derr)
+				continue
+			}
+			if pred3d {
+				zvRegionRec.Version = 9
+			}
+			decStart := time.Now()
+			recBlocks, derr := UnpackZVRegionBlocks(zvRegionRec)
+			decDur := time.Since(decStart)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "Error unpacking for bench: %v\n", derr)
+				continue
+			}
+			for seg := range recBlocks {
+				for _, sec := range recBlocks[seg] {
+					benchVoxels += int64(len(sec))
+				}
+			}
+			benchEncTime += encDur
+			benchDecTime += decDur
 		}
 
 		// Verify decompression roundtrip for the selected files
@@ -408,6 +446,15 @@ func runTranscode(files []string, pred3d bool, verify bool, debug map[string]boo
 
 		fmt.Printf("-----------------------------------------------------------------------\n")
 		fmt.Printf("%-35s %-12.0f %-12.0f %-10.4f\n", "Geometric Mean", geomOrig, geomNew, geomRatio)
+	}
+
+	if bench && benchVoxels > 0 {
+		mvox := float64(benchVoxels) / 1e6
+		encS := benchEncTime.Seconds()
+		decS := benchDecTime.Seconds()
+		fmt.Printf("\n--- Block Codec Speed (%.1fM voxels) ---\n", mvox)
+		fmt.Printf("  Encode: %8.3fs  %8.2f Mvox/s\n", encS, mvox/encS)
+		fmt.Printf("  Decode: %8.3fs  %8.2f Mvox/s\n", decS, mvox/decS)
 	}
 
 	if isDebug("pred3d") {

@@ -1,9 +1,22 @@
 # zvcr_tools — working notes
 
-Minecraft region (`.zvcr3`) recompression. The `pred3d` path is the active format:
-3D context-adaptive prediction over 16×16×16 sections + a binary match coder + a
-residual coder, all entropy-coded with rANS. Core code is in `3dpred.go`; the
-region encode/decode loops are in `zvcr.go`.
+Minecraft region (`.zvcr3`) recompression, ANS format version 9 (enabled with
+`-pred3d`). The **default block codec is the AnvilPacker-style rank coder**
+(`anvil.go`): per voxel it hashes the 3 causal neighbors into a context and codes
+the block's rank in a per-context self-organizing symbol list, with a FLIF
+exp/mantissa integer coder over count-limited adaptive bits — no prediction modes,
+no match flag, no residual. Non-constant sections are DataType 11; constant (K==1)
+sections are shared DataType-10 bare palette refs. It beats the legacy codec on
+ratio (0.4898 vs 0.4903 at -percent 5) and is ~40% faster to encode / ~15% faster
+to decode. See the "Ideas from AnvilPacker" section of `todo.md` for the design
+and tuning history.
+
+The **legacy codec** (`-legacy-pred`, code in `3dpred.go`) is the old path: 3D
+context-adaptive prediction over 16×16×16 sections + a binary match coder + a
+residual coder, all rANS-coded. Still present for comparison; the decoder picks
+the codec per section from the DataType (11 = rank, 10 = legacy/constant), so the
+format is self-describing and `-legacy-pred` only affects the encoder. The region
+encode/decode loops in `zvcr.go` dispatch between the two.
 
 ## Measuring an optimization (ratio and/or speed)
 

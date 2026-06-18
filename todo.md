@@ -208,6 +208,40 @@ architecture** from ours — it has no match/mismatch flag at all — so it's wo
 even though our match coder is 74% of the block stream and resists every added context.
 Its README claims it beats LZMA2:7; `docs/dev-notes.md` is the design log. Distilled:
 
+### IMPLEMENTED (`anvil.go`, `-anvil` flag) — beats pred3d on ratio AND speed
+
+Built A1+A2+A3+A4 as a parallel codec behind `-anvil` (DataType 11 sections;
+constant K==1 sections still share the DataType-10 bare-ref path; model persists
+region-wide like M1). **Result at -percent 5 (lossless, verified):**
+
+| codec  | ratio  | encode      | decode       |
+|--------|-------:|------------:|-------------:|
+| pred3d | 0.4903 | 58.2 Mvox/s | 97.4 Mvox/s  |
+| anvil  | **0.4898** | **81.3 Mvox/s (+40%)** | **112.4 Mvox/s (+15%)** |
+
+So the whole predict→match-flag→residual pipeline (modes, residual profiles,
+candidate remap) is replaced by one ranked integer per voxel and comes out
+ahead. Two design choices mattered most, in order:
+1. **Per-context match bit.** The dominant decision ("is this voxel its
+   context's top-ranked symbol?", i.e. rank 0) gets its own per-context adaptive
+   `bitChance` (`zeroCtx[ctx]`), mirroring why pred3d's match coder has 36864
+   contexts. Conditioning the whole rank on agreement-only (3 buckets) was the
+   first cut and gave 0.5261; splitting out the per-context rank-0 bit →0.5135.
+2. **Context bits.** Lemire-hash of (W,D,N) → `anvilCtxBits` slot. Sweeping the
+   slot count (the original 13 bits = 8192 collides heavily): 13:0.5135 →
+   14:0.5019 → 15:0.4963 → 16:0.4932 → 17:0.4914 → **18:0.4906** → 19:0.4903 →
+   20:0.4902 → 21:0.4900 (percent-2). Set to **18** (256K contexts) as the
+   knee; higher only buys ~0.1% for 4–8× the model memory.
+
+Untried tuning headroom (all cheap, each likely ~0.1–0.5%): A2 bubble
+hysteresis (`+(1+hits/32)`, currently plain freq>prev); richer conditioning on
+the non-zero rank coder (`rankNz`, currently agreement-only ×3); feeding more
+neighbors into the context hash; per-role `(limit,delta)` sweep; context-list
+cap (currently 32). The speed win also leaves room to *spend* cycles on a
+fatter/mixed context. **Still gated behind `-anvil`; not yet the default** (it's
+a format change — DataType 11 — so promoting it / dropping the pred3d path is a
+separate call).
+
 - [ ] **(A1) Value-context + symbol-ranking instead of a match coder (the big one).**
       Per voxel, AnvilPacker builds a context by **hashing the actual neighbor block IDs**
       (default 3 causal neighbors W/D/N → a 64-bit key → Lemire hash → 13-bit slot, so

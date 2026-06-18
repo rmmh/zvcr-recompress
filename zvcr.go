@@ -800,6 +800,11 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		matchN1 := make([]uint32, matchCtxCount)
 		initMatchPriors(matchN0, matchN1)
 
+		var anvilMdl *anvilModel
+		if anvilEnabled {
+			anvilMdl = newAnvilModel()
+		}
+
 		// An all-air section whose causal (west/north/down) neighbor planes are
 		// also all air produces a position-independent snapshot: every voxel
 		// matches the air prediction in the same constant context. We compute
@@ -827,6 +832,8 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 						emptyAirSnap = &s
 					}
 					snap = *emptyAirSnap
+				} else if anvilEnabled {
+					snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 				} else {
 					snap = EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, matchN0, matchN1)
 				}
@@ -1206,6 +1213,11 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 		matchN1 := make([]uint32, matchCtxCount)
 		initMatchPriors(matchN0, matchN1)
 
+		// Anvil rank-codec state persists across the region, mirroring the
+		// encoder. Allocated whenever any DataType-11 section may appear; constant
+		// (DataType-10) sections never touch it, so it stays symmetric.
+		anvilMdl := newAnvilModel()
+
 		// Empty-air fast path: most sections are empty sky encoded with a
 		// single shared snapshot that always decodes to all-air when the
 		// causal neighbors are air. Decode it once, then reuse the result for
@@ -1235,7 +1247,13 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 					continue
 				}
 
-				unpacked, err := UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal, matchN0, matchN1)
+				var unpacked []uint16
+				var err error
+				if snap.DataType == 11 {
+					unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, height, anvilMdl)
+				} else {
+					unpacked, err = UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal, matchN0, matchN1)
+				}
 				if err != nil {
 					return allBlocks, err
 				}
