@@ -393,6 +393,65 @@ func unmapResidual(mapped, pred uint16) uint16 {
 	return mapped + 1
 }
 
+// mapResidualCand maps a residual's local palette index to a coding symbol using a
+// per-voxel permutation that front-loads the causal candidates. The ordered,
+// deduplicated candidate local indices (cands[:nCand], none equal to localPred)
+// occupy symbols [0, nCand); every other palette value (excluding localPred and the
+// candidates) follows in ascending local-index order. Because 73%+ of residuals
+// equal the first causal candidate, this maps the most likely values onto the
+// lowest, highest-probability symbols. localPred is K when pred is not in palette.
+func mapResidualCand(localActual, localPred uint16, cands *[6]uint16, nCand int) uint16 {
+	for j := 0; j < nCand; j++ {
+		if cands[j] == localActual {
+			return uint16(j)
+		}
+	}
+	extra := uint16(0)
+	for i := uint16(0); i < localActual; i++ {
+		if i == localPred {
+			continue
+		}
+		isCand := false
+		for j := 0; j < nCand; j++ {
+			if cands[j] == i {
+				isCand = true
+				break
+			}
+		}
+		if !isCand {
+			extra++
+		}
+	}
+	return uint16(nCand) + extra
+}
+
+// unmapResidualCand inverts mapResidualCand.
+func unmapResidualCand(symbol, localPred uint16, cands *[6]uint16, nCand int) uint16 {
+	if int(symbol) < nCand {
+		return cands[symbol]
+	}
+	target := symbol - uint16(nCand)
+	for i := uint16(0); ; i++ {
+		if i == localPred {
+			continue
+		}
+		isCand := false
+		for j := 0; j < nCand; j++ {
+			if cands[j] == i {
+				isCand = true
+				break
+			}
+		}
+		if isCand {
+			continue
+		}
+		if target == 0 {
+			return i
+		}
+		target--
+	}
+}
+
 // findBestDC finds the most frequent local palette index in the sub-block.
 func findBestDC(localIndices []uint16, subBlockIndices []int, dcCounts []int) uint16 {
 	for _, idx := range subBlockIndices {
@@ -895,7 +954,31 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 				} else {
 					localPred = uint16(K)
 				}
-				mapped := mapResidual(localActual, localPred)
+				// Build the causal candidate list (in-palette, deduped, != pred).
+				rawCands := [6]uint16{wArray[idx], nArray[idx], dArray[idx], nwArray[idx], dwArray[idx], dnArray[idx]}
+				var cands [6]uint16
+				nCand := 0
+				for _, rv := range rawCands {
+					if !predSeen[rv] {
+						continue
+					}
+					lc := predValToLocal[rv]
+					if lc == localPred {
+						continue
+					}
+					dup := false
+					for j := 0; j < nCand; j++ {
+						if cands[j] == lc {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						cands[nCand] = lc
+						nCand++
+					}
+				}
+				mapped := mapResidualCand(localActual, localPred, &cands, nCand)
 				voxelMapped[voxelCount] = mapped
 				residualCounts[mapped]++
 			}
@@ -1186,7 +1269,31 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 				mapped := residualSlot2Sym[resSlot]
 				dec.Advance(residualCum[mapped], residualFreqs[mapped])
 				localPred := valToLocal[pred]
-				localActual := unmapResidual(mapped, localPred)
+				if localPred == 0xFFFF {
+					localPred = uint16(K)
+				}
+				// Rebuild the same causal candidate list the encoder used.
+				rawCands := [6]uint16{w, n, d, nw, dw, dn}
+				var cands [6]uint16
+				nCand := 0
+				for _, rv := range rawCands {
+					lc := valToLocal[rv]
+					if lc == 0xFFFF || lc == localPred {
+						continue
+					}
+					dup := false
+					for j := 0; j < nCand; j++ {
+						if cands[j] == lc {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						cands[nCand] = lc
+						nCand++
+					}
+				}
+				localActual := unmapResidualCand(mapped, localPred, &cands, nCand)
 				if int(localActual) < K {
 					val = palette[localActual]
 				} else {
