@@ -102,9 +102,24 @@ type anvilModel struct {
 	// to stay warm). Persisted region-wide so all 8192 contexts warm up.
 	zeroCtx []bitChance
 
-	rankNz  [3]*nzCoder // non-zero rank coder, conditioned on neighbor agreement
-	gRankNz *nzCoder    // global-list rank coder (first escape)
-	litNz   *nzCoder    // literal local-palette index (region-first sighting)
+	// rankNz: non-zero rank coder, conditioned on neighbor agreement (3) x a
+	// coarse bucket of the context-list length (anvilLenBuckets). The rank
+	// distribution's shape depends strongly on how many symbols the context holds.
+	rankNz  [3 * anvilLenBuckets]*nzCoder
+	gRankNz *nzCoder // global-list rank coder (first escape)
+	litNz   *nzCoder // literal local-palette index (region-first sighting)
+}
+
+const anvilLenBuckets = anvilCtxListCap + 1
+
+// anvilLenBucket maps a context-list length to a bucket for rankNz. The rank
+// distribution depends strongly on the list length, so each length gets its own
+// coder (len ranges 1..anvilCtxListCap).
+func anvilLenBucket(n int) int {
+	if n > anvilCtxListCap {
+		return anvilCtxListCap
+	}
+	return n
 }
 
 func newAnvilModel() *anvilModel {
@@ -361,10 +376,11 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, sym, localSym uint16) {
 			return
 		}
 		e.bit(&m.zeroCtx[ctx], 1, zeroLimit, zeroDelta)
+		rnz := m.rankNz[agr*anvilLenBuckets+anvilLenBucket(len(syms))]
 		if escape {
-			e.encodeInt(m.rankNz[agr], uint32(len(syms)-1))
+			e.encodeInt(rnz, uint32(len(syms)-1))
 		} else {
-			e.encodeInt(m.rankNz[agr], uint32(r-1))
+			e.encodeInt(rnz, uint32(r-1))
 			m.bumpCtx(ctx, r)
 			return
 		}
@@ -447,7 +463,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n uint16, palette []uint16
 			m.bumpCtx(ctx, 0)
 			return sym, nil
 		}
-		q := d.decodeInt(m.rankNz[agr])
+		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(len(syms))])
 		if int(q) != len(syms)-1 {
 			r := int(q) + 1
 			sym := syms[r]

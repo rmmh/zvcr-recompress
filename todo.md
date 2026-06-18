@@ -1,6 +1,6 @@
 # TODO
 
-Ratio is at **0.4898** (geometric mean, `-percent 5`), now produced by the
+Ratio is at **0.4843** (geometric mean, `-percent 5`), now produced by the
 **AnvilPacker-style rank codec (`anvil.go`), the default** as of the "anvil:
 ... now the default" commit (-legacy-pred selects the old path). It replaced the
 match-coder pipeline that the M1/M3/M4/M6 wins below tuned to 0.4903. Next anvil
@@ -249,13 +249,17 @@ Measure each at `-percent 2` then confirm at `-percent 5`; `-verify` before
 committing. The +40%/+15% speed surplus means we can afford to *spend* cycles on
 richer context. Roughly in expected-value order:
 
-- [ ] **(AN1) Richer conditioning on the non-zero rank coder.** `rankNz` is
-      currently agreement-only (3 buckets) and codes the rank *given* it's not 0 —
-      the second-most-common decision. Try conditioning it on the same/finer
-      context as the match bit (e.g. a coarse bucket of `ctx`, or solidity, or
-      `len(ctxSyms)`), or give the rank-1-vs-higher bit its own per-context
-      `bitChance` the way rank-0 got one. The rank distribution is where the
-      mismatch bits now live.
+- [x] **(AN1) Richer conditioning on the non-zero rank coder — DONE (0.4898 ->
+      0.4843 at -percent 5; 0.4906 -> 0.4852 at -percent 2).** `rankNz` was
+      agreement-only (3 buckets); now indexed by `agr(3) x anvilLenBucket(len(syms))`
+      — i.e. the rank coder is conditioned on the current context-list length. The
+      rank distribution's shape depends strongly on how many symbols the context
+      holds (escape sentinel is `len-1`, ranks spread with list size), so giving
+      each length its own `nzCoder` was the big lever. Sweep at -percent 2: 4 coarse
+      buckets 0.4895, 8 buckets 0.4862, per-length (anvilCtxListCap+1 = 33 buckets)
+      **0.4852** — finer kept helping, so it uses one coder per exact length. 3x33
+      small nzCoders stay warm region-wide. The other AN1 idea (per-context
+      rank-1-vs-higher bit) is still untried and could stack.
 - [ ] **(AN2) A2 bubble hysteresis.** `bumpCtx`/`bumpGlobal` currently swap on
       plain `freq[r] > freq[r-1]`, which thrashes near-ties. AnvilPacker bubbles
       while `freq[prev] <= freq[curr] + (1 + hits/32)` — add the `hits` counter and
