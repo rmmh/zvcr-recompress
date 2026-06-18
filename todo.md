@@ -264,10 +264,14 @@ richer context. Roughly in expected-value order:
       plain `freq[r] > freq[r-1]`, which thrashes near-ties. AnvilPacker bubbles
       while `freq[prev] <= freq[curr] + (1 + hits/32)` — add the `hits` counter and
       hysteresis term so a matured context stops reordering. Should sharpen rank 0.
-- [ ] **(AN3) More / different neighbors in the context hash.** `anvilCtx` hashes
-      only W/D/N. Adding the 3 diagonals (nw/dw/dn) or the 2-back neighbors gives a
-      sharper context (legacy used 6 neighbors + modes). Watch warmup/sparsity —
-      pair with a bits re-sweep since the active-context count changes.
+- [~] **(AN3) More / different neighbors in the context hash — nw diagonal TRIED,
+      REGRESSED.** Adding the `nw` in-plane diagonal (rx-1,ry,rz-1) as a 4th hash
+      neighbor regressed at bits=18 (0.4852 -> 0.4894) and only crawled back to 0.4853
+      at bits=22 (16x the context memory) — never beating the 3-neighbor 18-bit model.
+      `nw` is spatially *between* `w` and `n`, so it's largely redundant; warmup/
+      sparsity dominates. A *more informative* neighbor (2-below ry-2 for vertical
+      runs, or dw/dn) is still untried, but the dilution risk is real — any added
+      neighbor must pay for itself against a bits re-sweep. Lower priority now.
 - [x] **(AN4) Per-role `(limit, delta)` sweep — DONE (0.4843 -> 0.4689 at -percent 5;
       0.4852 -> 0.4706 at -percent 2). Biggest single anvil win.** The AnvilPacker
       defaults (`zero{48,21}`, `exp{32,4}`, `mant{16,4}`) were tuned for their
@@ -283,9 +287,10 @@ richer context. Roughly in expected-value order:
       0.4706 -> 0.4696 at -percent 2).** Symbols beyond the cap escape forever (pay
       escape + global rank), so a few extra slots keep moderately-frequent symbols
       local. Sweep at -percent 2: 24:0.4721, 32:0.4706, 40-56 flat at ~0.4695-0.4696,
-      64:0.4698. Set to 48 (knee; also lifts anvilLenBuckets to 49). Still untried:
-      seeding a new entry's freq above 1, or evicting the coldest instead of refusing
-      insertion past the cap.
+      64:0.4698. Set to 48 (knee; also lifts anvilLenBuckets to 49). Seeding a new
+      entry's freq above 1 (2/3/4) was **tried — flat (0.4696), no effect**, since
+      insertCtx appends at the back without bubbling. Evicting the coldest instead of
+      refusing insertion past the cap is still untried (but the cap is rarely hit).
 - [ ] **(AN6) Re-confirm `anvilCtxBits` after AN1–AN3.** The knee at 18 was found
       with the current (W/D/N, agreement-only-rank) model; sharper contexts or a
       different neighbor set will move it. Cheap to re-sweep.
@@ -346,6 +351,16 @@ richer context. Roughly in expected-value order:
       bitset for candidate membership, or skip the scan when nCand==0).
 
 ## Notes / dead ends (don't repeat)
+
+- **(anvil) Explicit escape bit is noise.** The context-list escape is coded as the
+  sentinel value `len-1` through `rankNz`. Splitting it into a dedicated per-(agr,len)
+  adaptive escape bit (coded after the rank-0 match bit, removing the sentinel) moved
+  0.4696 -> 0.4695 at -percent 2 — pure noise. Escapes are rare enough that the
+  sentinel was already cheap; not worth the extra `escCtx` array. Don't rebuild.
+- **(anvil) Decoupling `zeroCtx`'s (limit,delta) from the integer zero-flag role is
+  noise.** After AN4, gave the per-context match bit its own `ctxLimit/ctxDelta` and
+  swept independently — best was the same 14,5 as the shared `zero{}` (0.4706), no
+  gain. They want the same rate; keep them shared.
 
 - **Retuning the profile tails has no headroom.** The geometric tail beyond the
   head (index >= 24) is irrelevant: every symbol gets a `+1` freq floor in
