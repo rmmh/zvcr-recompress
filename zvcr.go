@@ -137,7 +137,7 @@ func unpack(packedData []uint64, bits int, snapshotLength int, palette []uint16,
 	mask := uint64(1<<bits) - 1
 	usableBits := 64 - bits
 
-	for cellIdx := 0; cellIdx < len(packedData); cellIdx++ {
+	for cellIdx := range packedData {
 		cell := packedData[cellIdx]
 		i := cellIdx * valuesPerLong
 		for bitIndex := 0; bitIndex <= usableBits && i < snapshotLength; bitIndex += bits {
@@ -339,7 +339,7 @@ func ReadZVCR(filePath string, wanted []int) ([]ChunkDatum, error) {
 	}
 
 	// 6. Region container segments
-	for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
+	for segmentIndex := range 1024 {
 		hasSegment := r.readByte()
 		if hasSegment == 0 {
 			continue
@@ -555,34 +555,43 @@ func DecodeZVRegion(data []byte) (*ZVRegion, error) {
 		protocolVersion = 765
 	}
 
-	paletteTableLen := r.readUint32()
-	paletteTable := make([]PaletteEntry, paletteTableLen)
+	var paletteTable []PaletteEntry
+	if version >= 9 {
+		var err error
+		paletteTable, err = decodePaletteTable(r)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		paletteTableLen := r.readUint32()
+		paletteTable = make([]PaletteEntry, paletteTableLen)
 
-	for i := 0; i < int(paletteTableLen); i++ {
-		palLen := r.readUint16()
-		if palLen > 256 {
-			raw := make([]byte, int(palLen)*2)
-			copy(raw, r.data[r.off:r.off+int(palLen)*2])
-			r.skip(int(palLen) * 2)
+		for i := 0; i < int(paletteTableLen); i++ {
+			palLen := r.readUint16()
+			if palLen > 256 {
+				raw := make([]byte, int(palLen)*2)
+				copy(raw, r.data[r.off:r.off+int(palLen)*2])
+				r.skip(int(palLen) * 2)
 
-			atoms := make([]uint16, palLen)
-			for j := 0; j < int(palLen); j++ {
-				atoms[j] = binary.LittleEndian.Uint16(raw[j*2 : (j+1)*2])
-			}
+				atoms := make([]uint16, palLen)
+				for j := 0; j < int(palLen); j++ {
+					atoms[j] = binary.LittleEndian.Uint16(raw[j*2 : (j+1)*2])
+				}
 
-			paletteTable[i] = PaletteEntry{
-				Length:   palLen,
-				Atoms:    atoms,
-				RawBytes: raw,
-			}
-		} else {
-			atoms := make([]uint16, palLen)
-			for j := 0; j < int(palLen); j++ {
-				atoms[j] = r.readUint16()
-			}
-			paletteTable[i] = PaletteEntry{
-				Length: palLen,
-				Atoms:  atoms,
+				paletteTable[i] = PaletteEntry{
+					Length:   palLen,
+					Atoms:    atoms,
+					RawBytes: raw,
+				}
+			} else {
+				atoms := make([]uint16, palLen)
+				for j := 0; j < int(palLen); j++ {
+					atoms[j] = r.readUint16()
+				}
+				paletteTable[i] = PaletteEntry{
+					Length: palLen,
+					Atoms:  atoms,
+				}
 			}
 		}
 	}
@@ -636,7 +645,7 @@ func DecodeZVRegion(data []byte) (*ZVRegion, error) {
 		}
 	}
 
-	for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
+	for segmentIndex := range 1024 {
 		hasSegment := r.readByte()
 		if hasSegment == 0 {
 			continue
@@ -790,7 +799,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		// 4096-voxel encode for the common empty-sky case with no ratio cost.
 		var emptyAirSnap *Snapshot
 
-		for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
+		for segmentIndex := range 1024 {
 			seg := zr.Segments[segmentIndex]
 			if seg.HasSegment == 0 {
 				continue
@@ -825,20 +834,24 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		buf.Write(pvBuf[:])
 	}
 
-	var u32Buf [4]byte
-	binary.LittleEndian.PutUint32(u32Buf[:], uint32(len(zr.PaletteTable)))
-	buf.Write(u32Buf[:])
+	if zr.Version >= 9 {
+		encodePaletteTable(&buf, zr.PaletteTable)
+	} else {
+		var u32Buf [4]byte
+		binary.LittleEndian.PutUint32(u32Buf[:], uint32(len(zr.PaletteTable)))
+		buf.Write(u32Buf[:])
 
-	for _, entry := range zr.PaletteTable {
-		var u16Buf [2]byte
-		binary.LittleEndian.PutUint16(u16Buf[:], entry.Length)
-		buf.Write(u16Buf[:])
-		if entry.Length > 256 {
-			buf.Write(entry.RawBytes)
-		} else {
-			for _, atom := range entry.Atoms {
-				binary.LittleEndian.PutUint16(u16Buf[:], atom)
-				buf.Write(u16Buf[:])
+		for _, entry := range zr.PaletteTable {
+			var u16Buf [2]byte
+			binary.LittleEndian.PutUint16(u16Buf[:], entry.Length)
+			buf.Write(u16Buf[:])
+			if entry.Length > 256 {
+				buf.Write(entry.RawBytes)
+			} else {
+				for _, atom := range entry.Atoms {
+					binary.LittleEndian.PutUint16(u16Buf[:], atom)
+					buf.Write(u16Buf[:])
+				}
 			}
 		}
 	}
@@ -869,7 +882,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		buf.Write(u32Buf[:])
 	}
 
-	for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
+	for segmentIndex := range 1024 {
 		seg := zr.Segments[segmentIndex]
 		buf.WriteByte(seg.HasSegment)
 		if seg.HasSegment == 0 {
@@ -1028,7 +1041,7 @@ func pack(unpacked []uint16, bits int, palette []uint16, direct bool) []uint64 {
 		}
 	}
 
-	for i := 0; i < len(unpacked); i++ {
+	for i := range unpacked {
 		cellIdx := i / valuesPerLong
 		valIdx := i % valuesPerLong
 		bitIndex := valIdx * bits
@@ -1158,7 +1171,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 	}
 
 	var allBlocks [1024][][]uint16
-	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+	for segmentIdx := range 1024 {
 		allBlocks[segmentIdx] = make([][]uint16, sectionCount)
 		for secIdx := 0; secIdx < sectionCount; secIdx++ {
 			allBlocks[segmentIdx][secIdx] = make([]uint16, 4096)
@@ -1187,7 +1200,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 		var emptyAirPalIdx uint32
 		haveEmptyAir := false
 
-		for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+		for segmentIdx := range 1024 {
 			seg := zr.Segments[segmentIdx]
 			if seg.HasSegment == 0 {
 				continue
@@ -1223,9 +1236,9 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 
 				// Copy to reconstructed cache if not already done by DecodeSection3DPredRegion
 				if snap.DataType != 10 {
-					for y := 0; y < 16; y++ {
-						for z := 0; z < 16; z++ {
-							for x := 0; x < 16; x++ {
+					for y := range 16 {
+						for z := range 16 {
+							for x := range 16 {
 								val := unpacked[y*256+z*16+x]
 								rx := cx*16 + x
 								ry := secIdx*16 + y
@@ -1240,7 +1253,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 		return allBlocks, nil
 	}
 
-	for segmentIdx := 0; segmentIdx < 1024; segmentIdx++ {
+	for segmentIdx := range 1024 {
 		seg := zr.Segments[segmentIdx]
 		if seg.HasSegment == 0 {
 			continue

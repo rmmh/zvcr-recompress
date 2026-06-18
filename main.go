@@ -196,7 +196,7 @@ func runDump(files []string, pred3d bool, debug map[string]bool) {
 
 		// Count segments
 		hasSegCount := 0
-		for i := 0; i < 1024; i++ {
+		for i := range 1024 {
 			if zvRegion.Segments[i].HasSegment != 0 {
 				hasSegCount++
 			}
@@ -348,14 +348,14 @@ func runTranscode(files []string, pred3d bool, verify bool, debug map[string]boo
 				}
 
 				mismatchCount := 0
-				for segmentIndex := 0; segmentIndex < 1024; segmentIndex++ {
+				for segmentIndex := range 1024 {
 					if zvRegion.Segments[segmentIndex].HasSegment == 0 {
 						continue
 					}
 					for secIdx := 0; secIdx < len(origBlocks[segmentIndex]); secIdx++ {
 						origSec := origBlocks[segmentIndex][secIdx]
 						recSec := recBlocks[segmentIndex][secIdx]
-						for i := 0; i < 4096; i++ {
+						for i := range 4096 {
 							if origSec[i] != recSec[i] {
 								mismatchCount++
 							}
@@ -414,14 +414,14 @@ func runTranscode(files []string, pred3d bool, verify bool, debug map[string]boo
 		fmt.Printf("\n--- 3D Prediction Statistics ---\n")
 		fmt.Printf("  - Residual Power Exponent: %.2f\n", ResidualPowerExponent)
 		totalModes := 0
-		for i := 0; i < NUM_MODES; i++ {
+		for i := range NUM_MODES {
 			totalModes += pred3dModeCounts[i]
 		}
 		modeNames := []string{
 			"DC", "West", "North", "Down", "Majority",
 			"Horiz-Planar", "Horiz-Majority", "Vert-X-Planar", "Vert-Z-Planar",
 		}
-		for i := 0; i < NUM_MODES; i++ {
+		for i := range NUM_MODES {
 			pct := 0.0
 			if totalModes > 0 {
 				pct = float64(pred3dModeCounts[i]) * 100.0 / float64(totalModes)
