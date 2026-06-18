@@ -22,9 +22,9 @@ import (
 var anvilEnabled bool
 
 const (
-	anvilCtxBits    = 18
+	anvilCtxBits    = 22
 	anvilCtxCount   = 1 << anvilCtxBits
-	anvilCtxListCap = 48 // max symbols kept per context list (escape beyond)
+	anvilCtxListCap = 96 // max symbols kept per context list (escape beyond)
 )
 
 // Per-bit-role count-limited estimator parameters (A4). limit caps the counter
@@ -89,18 +89,23 @@ type anvilModel struct {
 	// by frequency, with parallel freq counts. Lazily allocated.
 	ctxSyms [anvilCtxCount][]uint16
 	ctxFreq [anvilCtxCount][]uint32
+	ctxHits [anvilCtxCount]uint32
 
 	// Region-global self-organizing list (escape target) over raw block values.
 	gList []uint16
 	gFreq []uint32
 	gPos  []int32 // raw value -> index in gList, or -1
+	gHits uint32
 
 	// zeroCtx is the per-context probability that a voxel is its context's
 	// top-ranked symbol (rank 0) — the dominant "match" decision, given the rich
-	// per-context conditioning that the pred3d match coder also relies on. The
-	// remaining non-zero rank is coded by rankNz (conditioned only on agreement,
-	// to stay warm). Persisted region-wide so all 8192 contexts warm up.
-	zeroCtx []bitChance
+	// per-context conditioning that the pred3d match coder also relies on.
+	// oneCtx/twoCtx/threeCtx split low ranks from higher/escape ranks; the remaining
+	// rank is coded by rankNz (conditioned only on agreement and list length).
+	zeroCtx  []bitChance
+	oneCtx   []bitChance
+	twoCtx   []bitChance
+	threeCtx []bitChance
 
 	// rankNz: non-zero rank coder, conditioned on neighbor agreement (3) x a
 	// coarse bucket of the context-list length (anvilLenBuckets). The rank
@@ -131,6 +136,18 @@ func newAnvilModel() *anvilModel {
 	for i := range m.zeroCtx {
 		m.zeroCtx[i] = newBitChance()
 	}
+	m.oneCtx = make([]bitChance, anvilCtxCount)
+	for i := range m.oneCtx {
+		m.oneCtx[i] = newBitChance()
+	}
+	m.twoCtx = make([]bitChance, anvilCtxCount)
+	for i := range m.twoCtx {
+		m.twoCtx[i] = newBitChance()
+	}
+	m.threeCtx = make([]bitChance, anvilCtxCount)
+	for i := range m.threeCtx {
+		m.threeCtx[i] = newBitChance()
+	}
 	for i := range m.rankNz {
 		m.rankNz[i] = newNzCoder()
 	}
@@ -154,8 +171,8 @@ func paletteAtoms(e PaletteEntry) []uint16 {
 	return e.Atoms
 }
 
-func anvilCtx(w, d, n uint16) uint32 {
-	key := uint64(w) | uint64(d)<<16 | uint64(n)<<32
+func anvilCtx(w, d, n, d2 uint16) uint32 {
+	key := uint64(w) | uint64(d)<<16 | uint64(n)<<32 | uint64(d2)<<48
 	return uint32((key * 0x9E3779B97F4A7C15) >> (64 - anvilCtxBits))
 }
 
@@ -170,12 +187,14 @@ func anvilAgr(w, d, n uint16) int {
 }
 
 // bumpCtx increments the freq of the symbol at rank r in context ctx and bubbles
-// it toward the front while it is strictly more frequent than its predecessor.
+// it toward the front using AnvilPacker's count-method hysteresis.
 func (m *anvilModel) bumpCtx(ctx uint32, r int) {
 	f := m.ctxFreq[ctx]
 	s := m.ctxSyms[ctx]
 	f[r]++
-	for r > 0 && f[r] > f[r-1] {
+	m.ctxHits[ctx]++
+	currFreq := f[r] + (1 + m.ctxHits[ctx]/32)
+	for r > 0 && f[r-1] <= currFreq {
 		f[r], f[r-1] = f[r-1], f[r]
 		s[r], s[r-1] = s[r-1], s[r]
 		r--
@@ -183,10 +202,12 @@ func (m *anvilModel) bumpCtx(ctx uint32, r int) {
 }
 
 // bumpGlobal increments the freq of the symbol at global index g and bubbles it
-// forward, maintaining gPos for every swapped entry.
+// forward with the same hysteresis as bumpCtx, maintaining gPos for every swap.
 func (m *anvilModel) bumpGlobal(g int) {
 	m.gFreq[g]++
-	for g > 0 && m.gFreq[g] > m.gFreq[g-1] {
+	m.gHits++
+	currFreq := m.gFreq[g] + (1 + m.gHits/32)
+	for g > 0 && m.gFreq[g-1] <= currFreq {
 		m.gFreq[g], m.gFreq[g-1] = m.gFreq[g-1], m.gFreq[g]
 		m.gList[g], m.gList[g-1] = m.gList[g-1], m.gList[g]
 		m.gPos[m.gList[g]] = int32(g)
@@ -314,8 +335,9 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 				w := getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
 				d := getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
 				n := getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
+				d2 := getVoxelGlobal(rx, ry-2, rz, height, reconstructedRegion)
 				sym := blocks[y*256+z*16+x]
-				model.codeVoxelEnc(e, w, d, n, sym, predValToLocal[sym])
+				model.codeVoxelEnc(e, w, d, n, d2, sym, predValToLocal[sym])
 			}
 		}
 	}
@@ -353,8 +375,8 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 
 // codeVoxelEnc codes one voxel's symbol and evolves the model. localSym is the
 // symbol's index in the current section palette (for the region-first literal).
-func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, sym, localSym uint16) {
-	ctx := anvilCtx(w, d, n)
+func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16) {
+	ctx := anvilCtx(w, d, n, d2)
 	agr := anvilAgr(w, d, n)
 	syms := m.ctxSyms[ctx]
 
@@ -366,8 +388,8 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, sym, localSym uint16) {
 		}
 	}
 
-	// Per-context match bit (rank 0) + agreement-bucketed non-zero rank, with the
-	// sentinel value len-1 meaning escape. An empty context list skips the bit.
+	// Per-context low-rank bits, then rankNz for the remaining ranks. The rankNz
+	// sentinel is the final remaining rank and means escape.
 	escape := r < 0
 	if len(syms) > 0 {
 		if r == 0 {
@@ -376,11 +398,39 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, sym, localSym uint16) {
 			return
 		}
 		e.bit(&m.zeroCtx[ctx], 1, zeroLimit, zeroDelta)
+		if len(syms) > 1 {
+			if r == 1 {
+				e.bit(&m.oneCtx[ctx], 0, zeroLimit, zeroDelta)
+				m.bumpCtx(ctx, 1)
+				return
+			}
+			e.bit(&m.oneCtx[ctx], 1, zeroLimit, zeroDelta)
+		}
+		if len(syms) > 2 {
+			if r == 2 {
+				e.bit(&m.twoCtx[ctx], 0, zeroLimit, zeroDelta)
+				m.bumpCtx(ctx, 2)
+				return
+			}
+			e.bit(&m.twoCtx[ctx], 1, zeroLimit, zeroDelta)
+		}
+		if len(syms) > 3 {
+			if r == 3 {
+				e.bit(&m.threeCtx[ctx], 0, zeroLimit, zeroDelta)
+				m.bumpCtx(ctx, 3)
+				return
+			}
+			e.bit(&m.threeCtx[ctx], 1, zeroLimit, zeroDelta)
+		}
 		rnz := m.rankNz[agr*anvilLenBuckets+anvilLenBucket(len(syms))]
 		if escape {
-			e.encodeInt(rnz, uint32(len(syms)-1))
+			if len(syms) <= 3 {
+				e.encodeInt(rnz, 0)
+			} else {
+				e.encodeInt(rnz, uint32(len(syms)-4))
+			}
 		} else {
-			e.encodeInt(rnz, uint32(r-1))
+			e.encodeInt(rnz, uint32(r-4))
 			m.bumpCtx(ctx, r)
 			return
 		}
@@ -401,13 +451,25 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, sym, localSym uint16) {
 	m.insertCtx(ctx, sym)
 }
 
-// insertCtx appends sym (freq 1) to a context list if it has room.
+// insertCtx appends sym (freq 1) to a context list. If the list is full, replace
+// its coldest entry so escaped symbols still get a chance to become local.
 func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
-	if len(m.ctxSyms[ctx]) >= anvilCtxListCap {
+	syms := m.ctxSyms[ctx]
+	freq := m.ctxFreq[ctx]
+	if len(syms) < anvilCtxListCap {
+		m.ctxSyms[ctx] = append(syms, sym)
+		m.ctxFreq[ctx] = append(freq, 1)
 		return
 	}
-	m.ctxSyms[ctx] = append(m.ctxSyms[ctx], sym)
-	m.ctxFreq[ctx] = append(m.ctxFreq[ctx], 1)
+
+	cold := 0
+	for i := 1; i < len(freq); i++ {
+		if freq[i] < freq[cold] {
+			cold = i
+		}
+	}
+	syms[cold] = sym
+	freq[cold] = 1
 }
 
 // DecodeSection3DAnvil decodes a DataType-11 anvil section. palette is the
@@ -440,7 +502,8 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 				w := getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
 				dn := getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
 				nn := getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
-				sym, derr := model.codeVoxelDec(d, w, dn, nn, palette)
+				d2 := getVoxelGlobal(rx, ry-2, rz, height, reconstructedRegion)
+				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, palette)
 				if derr != nil {
 					return nil, derr
 				}
@@ -452,8 +515,8 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 	return res, nil
 }
 
-func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n uint16, palette []uint16) (uint16, error) {
-	ctx := anvilCtx(w, dd, n)
+func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []uint16) (uint16, error) {
+	ctx := anvilCtx(w, dd, n, d2)
 	agr := anvilAgr(w, dd, n)
 	syms := m.ctxSyms[ctx]
 
@@ -463,14 +526,33 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n uint16, palette []uint16
 			m.bumpCtx(ctx, 0)
 			return sym, nil
 		}
+		if len(syms) > 1 && d.bit(&m.oneCtx[ctx], zeroLimit, zeroDelta) == 0 {
+			sym := syms[1]
+			m.bumpCtx(ctx, 1)
+			return sym, nil
+		}
+		if len(syms) > 2 && d.bit(&m.twoCtx[ctx], zeroLimit, zeroDelta) == 0 {
+			sym := syms[2]
+			m.bumpCtx(ctx, 2)
+			return sym, nil
+		}
+		if len(syms) > 3 && d.bit(&m.threeCtx[ctx], zeroLimit, zeroDelta) == 0 {
+			sym := syms[3]
+			m.bumpCtx(ctx, 3)
+			return sym, nil
+		}
 		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(len(syms))])
-		if int(q) != len(syms)-1 {
-			r := int(q) + 1
+		escapeRank := 0
+		if len(syms) > 3 {
+			escapeRank = len(syms) - 4
+		}
+		if int(q) != escapeRank {
+			r := int(q) + 4
 			sym := syms[r]
 			m.bumpCtx(ctx, r)
 			return sym, nil
 		}
-		// q == len-1: escape to the global list.
+		// q == len-4: escape to the global list.
 	}
 
 	// Context escape; decode global rank.

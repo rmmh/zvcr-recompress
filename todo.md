@@ -1,6 +1,6 @@
 # TODO
 
-Ratio is at **0.4678** (geometric mean, `-percent 5`), now produced by the
+Ratio is at **0.4551** (geometric mean, `-percent 5`), now produced by the
 **AnvilPacker-style rank codec (`anvil.go`), the default** as of the "anvil:
 ... now the default" commit (-legacy-pred selects the old path). It replaced the
 match-coder pipeline that the M1/M3/M4/M6 wins below tuned to 0.4903. Next anvil
@@ -237,11 +237,11 @@ ahead. Two design choices mattered most, in order:
    `bitChance` (`zeroCtx[ctx]`), mirroring why the legacy match coder has 36864
    contexts. Conditioning the whole rank on agreement-only (3 buckets) was the
    first cut and gave 0.5261; splitting out the per-context rank-0 bit →0.5135.
-2. **Context bits.** Lemire-hash of (W,D,N) → `anvilCtxBits` slot. Sweeping the
+2. **Context bits.** Lemire-hash of (W,D,N) → `anvilCtxBits` slot. Initial sweep of the
    slot count (the original 13 bits = 8192 collides heavily): 13:0.5135 →
    14:0.5019 → 15:0.4963 → 16:0.4932 → 17:0.4914 → **18:0.4906** → 19:0.4903 →
-   20:0.4902 → 21:0.4900 (percent-2). Set to **18** (256K contexts) as the
-   knee; higher only buys ~0.1% for 4–8× the model memory.
+   20:0.4902 → 21:0.4900 (percent-2). After AN1/AN2/AN5, AN6 re-sweep moved the
+   setting to **22**; higher context counts pay now that context lists are sharper.
 
 ### Next steps for anvil (prioritized; all untried, each likely ~0.1–0.5%)
 
@@ -258,20 +258,29 @@ richer context. Roughly in expected-value order:
       each length its own `nzCoder` was the big lever. Sweep at -percent 2: 4 coarse
       buckets 0.4895, 8 buckets 0.4862, per-length (anvilCtxListCap+1 = 33 buckets)
       **0.4852** — finer kept helping, so it uses one coder per exact length. 3x33
-      small nzCoders stay warm region-wide. The other AN1 idea (per-context
-      rank-1-vs-higher bit) is still untried and could stack.
-- [ ] **(AN2) A2 bubble hysteresis.** `bumpCtx`/`bumpGlobal` currently swap on
-      plain `freq[r] > freq[r-1]`, which thrashes near-ties. AnvilPacker bubbles
-      while `freq[prev] <= freq[curr] + (1 + hits/32)` — add the `hits` counter and
-      hysteresis term so a matured context stops reordering. Should sharpen rank 0.
-- [~] **(AN3) More / different neighbors in the context hash — nw diagonal TRIED,
-      REGRESSED.** Adding the `nw` in-plane diagonal (rx-1,ry,rz-1) as a 4th hash
-      neighbor regressed at bits=18 (0.4852 -> 0.4894) and only crawled back to 0.4853
-      at bits=22 (16x the context memory) — never beating the 3-neighbor 18-bit model.
-      `nw` is spatially *between* `w` and `n`, so it's largely redundant; warmup/
-      sparsity dominates. A *more informative* neighbor (2-below ry-2 for vertical
-      runs, or dw/dn) is still untried, but the dilution risk is real — any added
-      neighbor must pay for itself against a bits re-sweep. Lower priority now.
+      small nzCoders stay warm region-wide. The other AN1 idea, a per-context
+      rank-1-vs-higher bit after the rank-0 miss, also stacked after AN6: 0.4589 ->
+      **0.4566** at -percent 5 and 0.4610 -> **0.4586** at -percent 2. It adds
+      `oneCtx[ctx]` and leaves `rankNz` to code rank>=2 plus escape. Extending the
+      same idea to rank 2 and rank 3 also still helped, with diminishing returns:
+      rank2 0.4564 -> **0.4554** at -percent 5 / 0.4578 -> **0.4569** at -percent 2;
+      rank3 0.4554 -> **0.4553** at -percent 5 / 0.4569 -> **0.4567** at -percent 2.
+      Stopped there for now; each extra rank split costs another full `anvilCtxCount`
+      `bitChance` array.
+- [x] **(AN2) A2 bubble hysteresis — DONE (0.4678 -> 0.4602 at -percent 5;
+      0.4696 -> 0.4622 at -percent 2).** `bumpCtx`/`bumpGlobal` now keep hit
+      counters and bubble while `freq[prev] <= freq[curr] + (1 + hits/32)`, matching
+      AnvilPacker's modified count-method update. This is a bigger win than expected:
+      near-tie ordering mattered a lot for both context-list rank 0 and global escapes.
+- [~] **(AN3) More / different neighbors in the context hash — 2-below HELPS
+      SLIGHTLY (0.4566 -> 0.4564 at -percent 5; 0.4586 -> 0.4578 at -percent 2).**
+      Adding the vertical 2-below neighbor `(rx,ry-2,rz)` as the 4th hash component
+      paid for itself after AN1/AN2/AN6, presumably by separating vertical column /
+      strata contexts. It is a small win but verified. Dead ends: adding the `nw`
+      in-plane diagonal (rx-1,ry,rz-1) regressed at bits=18 (0.4852 -> 0.4894) and
+      only crawled back to 0.4853 at bits=22, never beating the old 3-neighbor model;
+      adding `dw` (rx-1,ry-1,rz) after the 2-below win regressed hard at -percent 2
+      (0.4578 -> 0.4610). Redundant neighbors dilute context warmup fast.
 - [x] **(AN4) Per-role `(limit, delta)` sweep — DONE (0.4843 -> 0.4689 at -percent 5;
       0.4852 -> 0.4706 at -percent 2). Biggest single anvil win.** The AnvilPacker
       defaults (`zero{48,21}`, `exp{32,4}`, `mant{16,4}`) were tuned for their
@@ -289,11 +298,20 @@ richer context. Roughly in expected-value order:
       local. Sweep at -percent 2: 24:0.4721, 32:0.4706, 40-56 flat at ~0.4695-0.4696,
       64:0.4698. Set to 48 (knee; also lifts anvilLenBuckets to 49). Seeding a new
       entry's freq above 1 (2/3/4) was **tried — flat (0.4696), no effect**, since
-      insertCtx appends at the back without bubbling. Evicting the coldest instead of
-      refusing insertion past the cap is still untried (but the cap is rarely hit).
-- [ ] **(AN6) Re-confirm `anvilCtxBits` after AN1–AN3.** The knee at 18 was found
-      with the current (W/D/N, agreement-only-rank) model; sharper contexts or a
-      different neighbor set will move it. Cheap to re-sweep.
+      insertCtx appends at the back without bubbling. **Cold-entry eviction also helped**
+      after AN2: replacing the least-frequent entry when a full context escapes moved
+      0.4602 -> **0.4597** at -percent 5 and 0.4622 -> **0.4618** at -percent 2.
+      After rank splits + 2-below, the cap knee moved upward: 64:0.4566, 80:0.4566,
+      **96:0.4565**, 128:0.4565 (percent-2; 128 only 8 bytes better than 96).
+      Set cap to **96**, confirmed 0.4553 -> **0.4551** at -percent 5.
+- [x] **(AN6) Re-confirm `anvilCtxBits` after AN1/AN2/AN5 — DONE (0.4597 ->
+      0.4589 at -percent 5; 0.4618 -> 0.4610 at -percent 2).** Re-swept nearby
+      values after the sharper list ordering and cold-entry eviction: 19:0.4614,
+      20:0.4613, 21:0.4612, **22:0.4610**, 23:0.4610 (slightly worse by bytes).
+      Set `anvilCtxBits=22`; it is a memory-heavy choice versus the old 18-bit knee,
+      but the ratio gain now survives the -percent 5 confirmation. After the rank-1
+      split, a quick bracket still favored 22 in practice: 21:0.4587, **22:0.4586**,
+      23:0.4586 (only 42 bytes better than 22 at -percent 2, not worth doubling memory).
 - [ ] **(AN7) Mix two context models (PAQ-style, cf. M8).** Once single-context
       tuning saturates, keep a coarse and a fine context predictor for the match
       bit and logistic-mix them — the principled ceiling, and now affordable.
