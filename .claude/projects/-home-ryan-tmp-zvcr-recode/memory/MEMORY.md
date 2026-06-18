@@ -1,0 +1,2 @@
+- [Block-stream bit breakdown](blockstream-bit-breakdown.md) — match coder is 74% of pred3d bits; mismatch flag alone 49%
+- [Palette order-1 dead end](palette-order1-dead-end.md) — static rank-context palette coding not worth it; adaptive order-1 is the target

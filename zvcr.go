@@ -802,7 +802,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 
 		var anvilMdl *anvilModel
 		if anvilEnabled {
-			anvilMdl = newAnvilModel()
+			anvilMdl = acquireAnvilModel()
 		}
 
 		// An all-air section whose causal (west/north/down) neighbor planes are
@@ -1211,7 +1211,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 		// Anvil rank-codec state persists across the region, mirroring the
 		// encoder. Allocated whenever any DataType-11 section may appear; constant
 		// (DataType-10) sections never touch it, so it stays symmetric.
-		anvilMdl := newAnvilModel()
+		anvilMdl := acquireAnvilModel()
 
 		// Empty-air fast path: most sections are empty sky encoded with a
 		// single shared snapshot that always decodes to all-air when the

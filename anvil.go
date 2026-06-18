@@ -82,6 +82,16 @@ func newNzCoder() *nzCoder {
 	return nz
 }
 
+// reset restores an nzCoder to its freshly-allocated state (every bitChance back
+// to newBitChance), reusing the same struct so the region loop can reuse coders.
+func (nz *nzCoder) reset() {
+	nz.zero = newBitChance()
+	for i := range nz.exp {
+		nz.exp[i] = newBitChance()
+		nz.mant[i] = newBitChance()
+	}
+}
+
 // anvilModel is the region-persistent codec state (allocated once per region,
 // mirroring M1). Both encoder and decoder evolve it in identical voxel order.
 type anvilModel struct {
@@ -113,6 +123,12 @@ type anvilModel struct {
 	rankNz  [3 * anvilLenBuckets]*nzCoder
 	gRankNz *nzCoder // global-list rank coder (first escape)
 	litNz   *nzCoder // literal local-palette index (region-first sighting)
+
+	// touched lists every context that has had a symbol inserted in the current
+	// region (recorded once, when its list goes from empty to non-empty). reset()
+	// walks it to clear only the contexts a region actually used, instead of
+	// re-zeroing all anvilCtxCount entries — see acquireAnvilModel.
+	touched []uint32
 }
 
 const anvilLenBuckets = anvilCtxListCap + 1
@@ -156,6 +172,53 @@ func newAnvilModel() *anvilModel {
 		m.gPos[i] = -1
 	}
 	return m
+}
+
+// reset restores the model to its freshly-allocated state without re-zeroing all
+// anvilCtxCount entries. Only contexts in m.touched were modified this region, so
+// clearing those (plus the small global/coder state) is enough to make the model
+// bit-identical to a fresh newAnvilModel for the next region. The per-context
+// slices keep their backing arrays (truncated to length 0) so they are reused.
+func (m *anvilModel) reset() {
+	for _, ctx := range m.touched {
+		m.ctxSyms[ctx] = m.ctxSyms[ctx][:0]
+		m.ctxFreq[ctx] = m.ctxFreq[ctx][:0]
+		m.ctxHits[ctx] = 0
+		m.zeroCtx[ctx] = newBitChance()
+		m.oneCtx[ctx] = newBitChance()
+		m.twoCtx[ctx] = newBitChance()
+		m.threeCtx[ctx] = newBitChance()
+	}
+	m.touched = m.touched[:0]
+
+	for _, sym := range m.gList {
+		m.gPos[sym] = -1
+	}
+	m.gList = m.gList[:0]
+	m.gFreq = m.gFreq[:0]
+	m.gHits = 0
+
+	for i := range m.rankNz {
+		m.rankNz[i].reset()
+	}
+	m.gRankNz.reset()
+	m.litNz.reset()
+}
+
+// sharedAnvilModel is reused across all regions. The 352 MB context store is
+// allocated once (newAnvilModel) and reset() between regions instead of being
+// reallocated and re-zeroed per region. Encode/decode run strictly sequentially
+// (no goroutine codec parallelism), and every entry point resets at its start,
+// so a single shared instance is safe even though EncodeZVRegion nests a decode.
+var sharedAnvilModel *anvilModel
+
+func acquireAnvilModel() *anvilModel {
+	if sharedAnvilModel == nil {
+		sharedAnvilModel = newAnvilModel()
+	} else {
+		sharedAnvilModel.reset()
+	}
+	return sharedAnvilModel
 }
 
 // paletteAtoms returns a section palette as block values, handling the
@@ -508,6 +571,13 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 	syms := m.ctxSyms[ctx]
 	freq := m.ctxFreq[ctx]
+	if len(syms) == 0 {
+		// First symbol for this context this region: record it so reset() can
+		// clear exactly the contexts that were used. A context's bitChances are
+		// only ever touched when its list is non-empty (the nSyms>0 block in
+		// codeVoxelEnc/Dec), so insertCtx-on-empty captures the full touched set.
+		m.touched = append(m.touched, ctx)
+	}
 	if len(syms) < anvilCtxListCap {
 		m.ctxSyms[ctx] = append(syms, sym)
 		m.ctxFreq[ctx] = append(freq, 1)
