@@ -1,7 +1,9 @@
 # TODO
 
-Ratio is at **0.5023** (geometric mean, `-percent 5`; was 0.5047 before M1
-persisted the match counts across sections). See `CLAUDE.md` for how to
+Ratio is at **0.4903** (geometric mean, `-percent 5`). Recent match-coder wins:
+M1 (persist counts across sections) 0.5047->0.5023, M4 (per-block y-height
+context) 0.5023->0.4924, M6 (4-level cluster count) 0.4924->0.4915, M3 (slower
+adaptation, cap 128->256) 0.4915->0.4903. See `CLAUDE.md` for how to
 measure/verify any of these.
 
 ## Where the bits go (measured `-percent 2`, each category zstd-1'd separately)
@@ -109,15 +111,17 @@ Key facts:
 The binary match coder is **74% of the block stream** (mismatch 49% + match 25%), so
 this is where the bits are. Current design (`3dpred.go`): per-voxel match/mismatch bit,
 adaptive counts `n0/n1` per context, `f0 = f0Table[n0][n1]`, counts halved when
-`n0+n1>128`, seeded by `initMatchPriors`. Context = `classifyContextAdaptive` (agreement
-{0,1,2} × solidCtx{8} = 24) × `clusterCtx`{2} = **48 contexts**.
+`n0+n1>matchCountCap` (256, M3), seeded by `initMatchPriors`. Context =
+`classifyContextAdaptive` (agreement{0,1,2} × solidCtx{8} = 24) × `yBucket` (per-block
+world-Y, 384, M4) × `clusterCtx` (0..3 mismatched causal neighbors, M6) = **36864
+contexts**, persisted across the region (M1).
 
-**The governing constraint:** counts reset per section (4096 voxels), so any *added*
-context dimension must warm up inside one section or it regresses. This has killed
-mode→216, pred-air→48, and a 4-level cluster count (see dead ends). The two things that
-beat the constraint: (a) good per-context **priors** so a context is useful before it
-adapts, and (b) **persisting counts across sections** so warmup happens once per region.
-Idea **(M1) is the keystone** — it changes the cost/benefit of every other context idea.
+**The (former) governing constraint:** counts used to reset per section (4096 voxels),
+so any added context dimension had to warm up inside one section or it regressed —
+killing mode→216, pred-air→48, and a 4-level cluster count. **M1 removed this
+constraint** by persisting counts across the whole region (~thousands of voxels/context
+per region), which is what unlocked M4/M6. The remaining open ideas (B–E) should now be
+re-evaluated in that light.
 
 ### A. Make contexts warm up (attack the sparsity constraint)
 - [x] **(M1) Persist `n0/n1` across sections in a region — DONE (0.5047 -> 0.5023 at
@@ -131,23 +135,36 @@ Idea **(M1) is the keystone** — it changes the cost/benefit of every other con
       identical segment-major/section-minor order — bit-symmetric, verified lossless.
       **Now re-test every context idea below that previously regressed (M6, M7, mode->216,
       pred-air->48, finer cluster counts): warmup is no longer per-section.**
-- [ ] **(M2) Per-context learned priors.** `initMatchPriors` only has 2 distinct seeds
-      (cluster parity). Measure empirical mismatch rate for all 48 contexts across the
-      corpus and bake per-context priors. Cheap; helps warmup directly. Pairs with, or
-      partially substitutes for, M1.
-- [ ] **(M3) Two-rate / dual-counter estimator.** Replace the single halving counter with
-      a fast+slow adaptive pair (or a fixed-rate probability state à la LPAQ). Adapts
-      quicker on a cold context without losing stability — another angle on warmup.
+- [x] **(M2) Per-context learned priors — TRIED, DROPPED (ceiling ~0.1%).** Measured the
+      empirical mismatch rate for all 36864 contexts (`-debug mprior` instrumentation,
+      since reverted) and seeded `initMatchPriors` from it, smoothed toward the cluster
+      mean, swept total/smoothing. **Even with the priors trained on the test data (an
+      optimistic, contaminated ceiling) the gain was only 0.4915 -> 0.4910**, flat across
+      all T/alpha. Reason: with M1, adaptation washes the prior out within a few dozen
+      observations and the dense contexts (where most voxels are) dominate. The structure
+      IS there (rate varies 0.0017 bedrock → 0.48 deep caves by y; 0.007 air → 0.60 by
+      base) but the adaptive counter already captures it per region. Not worth baking a
+      36864-entry table. Priors stay cluster-level only (`clusterPriors`).
+- [x] **(M3) Slower adaptation — DONE via cap 128 -> 256 (0.4915 -> 0.4903).** Not the
+      dual-counter design originally sketched; the simple win was just enlarging the
+      `matchCountCap` halving threshold (the counter's memory window). Swept at -percent 5:
+      128:0.4915, 192:0.4907, **256:0.4903**, 384:0.4904, 512:0.4905. This was the better
+      lever than M2 (longer history beats a static prior). A fast+slow dual-counter /
+      LPAQ-style state machine is still untried and could add more.
 
-### B. Better context signals (only cheap to try *after* M1/M2)
-- [ ] **(M4) y-height context.** Terrain is strongly layered (bedrock/stone/ore/surface/
-      air bands); mismatch rate varies enormously by height. Coarse y-bucket is a strong,
-      cheap signal. Likely the highest-value new dimension.
+### B. Better context signals
+- [x] **(M4) y-height context — DONE (0.5023 -> 0.4924).** Added per-block world-Y
+      (`secIdx*16 + y`, 384 buckets) as a match-context dimension. The granularity sweep
+      helped monotonically (section 0.4989 → half 0.4969 → quarter → per-block 0.4924 at
+      -percent 5), so it uses full resolution. Only viable because M1 persists counts.
+      Highest-value new dimension as predicted.
 - [ ] **(M5) Feed `nCand` into the match context.** `nCand` (distinct causal candidates)
-      is already computed; a chaotic neighborhood (high nCand) predicts higher mismatch.
-      Free signal, no new computation.
-- [ ] **(M6) Re-try finer cluster count (0/1/2/3 mismatched neighbors).** Regressed before
-      due to warmup; re-test under M1.
+      is currently computed only on mismatch; feeding it to the match context needs it for
+      every voxel (extra cost). A chaotic neighborhood (high nCand) predicts higher
+      mismatch. Re-evaluate now that M1 makes the added dimension affordable.
+- [x] **(M6) Finer cluster count (0/1/2/3 mismatched neighbors) — DONE (0.4924 -> 0.4915).**
+      Regressed pre-M1 (too sparse per section); under persistent counts it helps. Seeded
+      with per-level priors (~6/25/40/50% mismatch, measured-confirmed by M2's dump).
 - [ ] **(M7) Mode-conditioned context.** Condition f0 on the sub-block's chosen mode (DC
       vs planar vs directional have different reliability). Regressed as a raw ×9 split;
       re-test under M1, or fold in as a coarse 2–3 bucket (DC / directional / planar).
@@ -175,6 +192,64 @@ Predictor match rate is **92.11%**; every avoided mismatch saves ~2.3b flag + re
 - [ ] **(M12) Run-length the match stream.** Matches are ~94%, so runs are long. ANS
       already codes a 0.94 bit at ~0.09b, so the upside over a *well-modeled* binary coder
       is small — low priority, but note it if M1–M3 stall.
+
+### Status after the M1-keystone batch
+Landed M1, M4, M6, M3 (cap) for 0.5047 -> 0.4903 at -percent 5. M2 dropped (priors
+don't matter once adaptation is decent). Still open and now cheap to try: **M5** (nCand
+dimension), **M7** (mode-conditioned), **M3 dual-counter** (fast+slow), and the
+mismatch-reduction ideas **M9-M11**. M8 (logistic mixing) remains the principled ceiling
+if stacking more crossed dimensions starts to saturate.
+
+## Ideas from AnvilPacker (external, github.com/Rafiuth/AnvilPacker)
+
+AnvilPacker is a C# Minecraft region recompressor. Its active block codec (`v1`:
+`BlockCodecV1.cs` + `Context.cs` + `NzCoder.cs`) takes a **fundamentally different
+architecture** from ours — it has no match/mismatch flag at all — so it's worth mining
+even though our match coder is 74% of the block stream and resists every added context.
+Its README claims it beats LZMA2:7; `docs/dev-notes.md` is the design log. Distilled:
+
+- [ ] **(A1) Value-context + symbol-ranking instead of a match coder (the big one).**
+      Per voxel, AnvilPacker builds a context by **hashing the actual neighbor block IDs**
+      (default 3 causal neighbors W/D/N → a 64-bit key → Lemire hash → 13-bit slot, so
+      8192 contexts) and codes the block's **rank in a per-context frequency-sorted list**,
+      not a match flag + residual. A "match" just falls out as rank 0/1; a miss is a higher
+      rank — one unified integer per voxel, no 49%-of-bits mismatch flag to pay. This is the
+      direct attack on the thing our menu says is the lever (the match/no-match decision).
+      Our 6-candidate predictor already computes most of the needed neighborhood; the
+      experiment is: replace match+residual coding with a single per-context ranked-symbol
+      coder and compare bits. Contexts are **persisted across the whole region** (allocated
+      once, never reset per section) — consistent with M1 and arguably the reason a fat
+      value context is affordable for them.
+- [ ] **(A2) Per-context self-organizing list / "count method" MTF.** Each context keeps
+      its palette reordered so frequent symbols sit at low ranks, updated incrementally
+      (no re-sort): on each hit, bump the symbol's freq and bubble it forward while
+      `freq[prev] <= freq[curr] + (1 + hits/32)`. The `+(1+hits/32)` is a hysteresis term
+      that stops thrashing as a context matures. Cheap way to turn "neighbor value" into a
+      small integer without an explicit candidate list — relevant to A1 and to our
+      residual-tail candidate ordering (where we found fixed priority already near-optimal,
+      but a self-organizing order is the adaptive alternative).
+- [ ] **(A3) FLIF "NzCoder" exp/mantissa integer coder for ranks/residuals.** Codes a
+      non-negative int as: a zero flag, then a unary-coded exponent `e=floor(log2(v))`,
+      then `e` mantissa bits — **each bit has its own adaptive binary probability** (separate
+      chance arrays for zero / exp[i] / mant[i]). This is a clean, table-free way to code an
+      unbounded integer with learned per-position stats; directly applicable to our residual
+      symbols (an alternative to the static-freq profile) and required by A1's rank coding.
+- [ ] **(A4) Count-limited adaptive binary estimator (= M3, with a concrete recipe).**
+      Their `BitChance` updates `p += (target - p) / (count + delta)` with `count` capped at
+      `limit`, so the learning rate starts fast (cold context) and settles to a fixed slow
+      rate — a two-phase adapt with one counter, no dual estimator needed. They also tune
+      `(limit, delta)` *per bit role* (zero=48/21, exp=32/4, mant=16/4), i.e. the zero flag
+      adapts slowest/most-stable. This is a cheap, principled replacement for our
+      `f0Table[n0][n1]` + halving and directly serves M3 and any binary-coder path (M8).
+- [ ] **(A5) Strip recomputable data — verify we already do.** AnvilPacker's biggest single
+      win is dropping **lighting + heightmaps** entirely and recomputing them from block
+      data + block attributes on decode (`RepDataEncMode.Strip` when all blocks are known;
+      estimates attributes via per-block light/opacity histograms when not). Our breakdown
+      has no lighting/heightmap categories, so the `.zvcr3` format likely already excludes
+      them — but confirm none of that derivable data is riding along in the NBT/`states`
+      stream. (Lossy hidden-block removal — replacing fully-occluded blocks with their most
+      frequent neighbor — is also their big lever but is **out of scope for lossless
+      transcode**; noted only for completeness.)
 
 ## Speed ideas
 
