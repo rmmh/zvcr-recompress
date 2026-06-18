@@ -56,6 +56,44 @@ func init() {
 	}
 }
 
+// f0Table[n0][n1] holds the clamped match probability n0*ANS_M/(n0+n1) used by
+// the binary match coder. The adaptive counts are capped so n0+n1 <= 128, so a
+// small table replaces a per-voxel integer division.
+var f0Table [129][129]uint32
+
+func init() {
+	for a := 0; a <= 128; a++ {
+		for b := 0; b <= 128; b++ {
+			if a+b == 0 {
+				continue
+			}
+			f0 := (uint32(a) * ANS_M) / uint32(a+b)
+			if f0 < 1 {
+				f0 = 1
+			} else if f0 > ANS_M-1 {
+				f0 = ANS_M - 1
+			}
+			f0Table[a][b] = f0
+		}
+	}
+}
+
+// computeF0 returns the clamped match probability for the given adaptive counts,
+// using f0Table on the common path and falling back to division if the counts
+// ever exceed the table range.
+func computeF0(n0, n1 uint32) uint32 {
+	if n0 <= 128 && n1 <= 128 {
+		return f0Table[n0][n1]
+	}
+	f0 := (n0 * ANS_M) / (n0 + n1)
+	if f0 < 1 {
+		f0 = 1
+	} else if f0 > ANS_M-1 {
+		f0 = ANS_M - 1
+	}
+	return f0
+}
+
 // GetParametricResidualFreqs returns a normalized power-law frequency table.
 func GetParametricResidualFreqs(K int, p float64) []uint32 {
 	freqs := make([]uint32, K)
@@ -775,12 +813,7 @@ func EncodeSection3DPredRegion(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int
 			pred := PredictVoxelPrecalculated(sbH.mode, sbH.dcVal, idx, &wArray, &nArray, &dArray, &nwArray, &dwArray, &dnArray)
 			ctx := ctxArray[idx]
 
-			f0 := (n0[ctx] * ANS_M) / (n0[ctx] + n1[ctx])
-			if f0 < 1 {
-				f0 = 1
-			} else if f0 > ANS_M-1 {
-				f0 = ANS_M - 1
-			}
+			f0 := computeF0(n0[ctx], n1[ctx])
 			voxelF0[voxelCount] = f0
 
 			if actual == pred {
@@ -1061,12 +1094,7 @@ func DecodeSection3DPredRegion(snap Snapshot, paletteTable []PaletteEntry, lengt
 			ctx := agreement*8 + solidCtx
 			pred := predictMode(sbH.mode, sbH.dcVal, w, n, d, nw, dw, dn)
 
-			f0 := (n0[ctx] * ANS_M) / (n0[ctx] + n1[ctx])
-			if f0 < 1 {
-				f0 = 1
-			} else if f0 > ANS_M-1 {
-				f0 = ANS_M - 1
-			}
+			f0 := computeF0(n0[ctx], n1[ctx])
 			f1 := ANS_M - f0
 
 			isMatchSlot := dec.GetCurrentFreq()
