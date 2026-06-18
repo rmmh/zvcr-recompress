@@ -104,6 +104,73 @@ Key facts:
 - [ ] **Biome modeling (1.5% / 310KB).** Biomes pass through as raw snapshots; zstd-1
       already gets 0.049, so ROI is low, but a small 4×4×4 predictor could help.
 
+## Match-coding experiment menu
+
+The binary match coder is **74% of the block stream** (mismatch 49% + match 25%), so
+this is where the bits are. Current design (`3dpred.go`): per-voxel match/mismatch bit,
+adaptive counts `n0/n1` per context, `f0 = f0Table[n0][n1]`, counts halved when
+`n0+n1>128`, seeded by `initMatchPriors`. Context = `classifyContextAdaptive` (agreement
+{0,1,2} × solidCtx{8} = 24) × `clusterCtx`{2} = **48 contexts**.
+
+**The governing constraint:** counts reset per section (4096 voxels), so any *added*
+context dimension must warm up inside one section or it regresses. This has killed
+mode→216, pred-air→48, and a 4-level cluster count (see dead ends). The two things that
+beat the constraint: (a) good per-context **priors** so a context is useful before it
+adapts, and (b) **persisting counts across sections** so warmup happens once per region.
+Idea **(M1) is the keystone** — it changes the cost/benefit of every other context idea.
+
+### A. Make contexts warm up (attack the sparsity constraint)
+- [ ] **(M1) Persist `n0/n1` across sections in a region (keystone).** Carry the adaptive
+      counts forward instead of re-`initMatchPriors`-ing per section. Sections decode in a
+      fixed order so this is symmetric. The old "conflicts with the empty-air fast path"
+      objection (dead ends) **may now be void**: constant sections are bare palette refs
+      that never run the match coder on either side, so they no longer perturb the counts.
+      If this lands, *re-test every context idea below that previously regressed.*
+- [ ] **(M2) Per-context learned priors.** `initMatchPriors` only has 2 distinct seeds
+      (cluster parity). Measure empirical mismatch rate for all 48 contexts across the
+      corpus and bake per-context priors. Cheap; helps warmup directly. Pairs with, or
+      partially substitutes for, M1.
+- [ ] **(M3) Two-rate / dual-counter estimator.** Replace the single halving counter with
+      a fast+slow adaptive pair (or a fixed-rate probability state à la LPAQ). Adapts
+      quicker on a cold context without losing stability — another angle on warmup.
+
+### B. Better context signals (only cheap to try *after* M1/M2)
+- [ ] **(M4) y-height context.** Terrain is strongly layered (bedrock/stone/ore/surface/
+      air bands); mismatch rate varies enormously by height. Coarse y-bucket is a strong,
+      cheap signal. Likely the highest-value new dimension.
+- [ ] **(M5) Feed `nCand` into the match context.** `nCand` (distinct causal candidates)
+      is already computed; a chaotic neighborhood (high nCand) predicts higher mismatch.
+      Free signal, no new computation.
+- [ ] **(M6) Re-try finer cluster count (0/1/2/3 mismatched neighbors).** Regressed before
+      due to warmup; re-test under M1.
+- [ ] **(M7) Mode-conditioned context.** Condition f0 on the sub-block's chosen mode (DC
+      vs planar vs directional have different reliability). Regressed as a raw ×9 split;
+      re-test under M1, or fold in as a coarse 2–3 bucket (DC / directional / planar).
+
+### C. Context mixing (sparsity-resistant by construction)
+- [ ] **(M8) Logistic mixing of several coarse models (PAQ-style).** Instead of one fat
+      context, keep several *coarse* independent predictors (agreement, cluster, y-band,
+      mode) and mix their probabilities with a learned logistic gate into a single f0.
+      Each model stays dense/warm; the mix captures interactions that a crossed context
+      can't afford. More code, but it's the principled fix for "contexts too sparse" and
+      the natural ceiling for A+B. Needs a binary arithmetic/range coder path alongside
+      (or replacing) the current static-freq ANS match bit.
+
+### D. Reduce mismatches at the source (cheaper than coding them)
+Predictor match rate is **92.11%**; every avoided mismatch saves ~2.3b flag + residual.
+- [ ] **(M9) Pick sub-block mode by estimated coded bits, not raw match count.** Current
+      selection maximizes matches; the cheaper choice accounts for residual cost of the
+      misses and the mode-header cost.
+- [ ] **(M10) Sweep sub-block size.** 8×8×8 (8/section) is arbitrary. 4×4×4 gives finer
+      mode adaptation (more header, fewer mismatches); whole-section is the opposite trade.
+- [ ] **(M11) New predictors** (diagonal/gradient, 2-below, second-ring, small weighted
+      blend) to raise the base match rate. Overlaps with the residual-tail candidate idea.
+
+### E. Coding structure
+- [ ] **(M12) Run-length the match stream.** Matches are ~94%, so runs are long. ANS
+      already codes a 0.94 bit at ~0.09b, so the upside over a *well-modeled* binary coder
+      is small — low priority, but note it if M1–M3 stall.
+
 ## Speed ideas
 
 - [ ] **Reduce per-residual O(K) cost.** The candidate map/unmap added an O(K) scan per
@@ -141,5 +208,7 @@ Key facts:
   most-voted one, so the fixed (w,n,d,nw,dw,dn) priority is already near-optimal.
 - Adding match-coder contexts (mode->216, pred-air->48) **hurt** — counts reset per
   section so finer contexts never warm up. Wins came from residual modeling instead.
-- Persisting context stats across a region conflicts with the empty-air fast path and
-  the well-chosen `n1=16` prior already covers most warmup; not worth it.
+- Persisting context stats across a region was previously shelved (conflicts with the
+  empty-air fast path; the `n1=16` prior covers most warmup). **Re-opened as M1** in the
+  match-coding menu: constant sections are now bare palette refs that never touch the
+  match counts, so the fast-path conflict should be gone — worth a real measurement.
