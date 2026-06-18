@@ -1,10 +1,16 @@
 # TODO
 
-Ratio is at **0.4903** (geometric mean, `-percent 5`). Recent match-coder wins:
-M1 (persist counts across sections) 0.5047->0.5023, M4 (per-block y-height
-context) 0.5023->0.4924, M6 (4-level cluster count) 0.4924->0.4915, M3 (slower
-adaptation, cap 128->256) 0.4915->0.4903. See `CLAUDE.md` for how to
-measure/verify any of these.
+Ratio is at **0.4898** (geometric mean, `-percent 5`), now produced by the
+**AnvilPacker-style rank codec (`anvil.go`), the default** as of the "anvil:
+... now the default" commit (-legacy-pred selects the old path). It replaced the
+match-coder pipeline that the M1/M3/M4/M6 wins below tuned to 0.4903. Next anvil
+work is in "Next steps for anvil" under the AnvilPacker section. See `CLAUDE.md`
+for how to measure/verify.
+
+The match-coder history (legacy `3dpred.go`, `-legacy-pred`) is kept below for
+reference: M1 (persist counts across sections) 0.5047->0.5023, M4 (per-block
+y-height context) 0.5023->0.4924, M6 (4-level cluster count) 0.4924->0.4915, M3
+(slower adaptation, cap 128->256) 0.4915->0.4903.
 
 ## Where the bits go (measured `-percent 2`, each category zstd-1'd separately)
 
@@ -208,23 +214,27 @@ architecture** from ours — it has no match/mismatch flag at all — so it's wo
 even though our match coder is 74% of the block stream and resists every added context.
 Its README claims it beats LZMA2:7; `docs/dev-notes.md` is the design log. Distilled:
 
-### IMPLEMENTED (`anvil.go`, `-anvil` flag) — beats pred3d on ratio AND speed
+### IMPLEMENTED + DEFAULT (`anvil.go`) — beats legacy pred3d on ratio AND speed
 
-Built A1+A2+A3+A4 as a parallel codec behind `-anvil` (DataType 11 sections;
-constant K==1 sections still share the DataType-10 bare-ref path; model persists
-region-wide like M1). **Result at -percent 5 (lossless, verified):**
+Built A1+A2+A3+A4 in `anvil.go` and made it the **default** version-9 block codec
+(commit "anvil: AnvilPacker-style rank codec, now the default"). `-pred3d` now
+emits it; `-legacy-pred` selects the old predict+match+residual path. Non-constant
+sections are DataType 11; constant K==1 sections still share the DataType-10
+bare-ref path; the decoder dispatches per section on DataType, so the format is
+self-describing and `-legacy-pred` only affects the encoder. Model persists
+region-wide like M1. **Result at -percent 5 (lossless, verified):**
 
-| codec  | ratio  | encode      | decode       |
-|--------|-------:|------------:|-------------:|
-| pred3d | 0.4903 | 58.2 Mvox/s | 97.4 Mvox/s  |
-| anvil  | **0.4898** | **81.3 Mvox/s (+40%)** | **112.4 Mvox/s (+15%)** |
+| codec        | ratio  | encode      | decode       |
+|--------------|-------:|------------:|-------------:|
+| legacy pred3d| 0.4903 | 58.2 Mvox/s | 97.4 Mvox/s  |
+| anvil        | **0.4898** | **81.3 Mvox/s (+40%)** | **112.4 Mvox/s (+15%)** |
 
 So the whole predict→match-flag→residual pipeline (modes, residual profiles,
 candidate remap) is replaced by one ranked integer per voxel and comes out
 ahead. Two design choices mattered most, in order:
 1. **Per-context match bit.** The dominant decision ("is this voxel its
    context's top-ranked symbol?", i.e. rank 0) gets its own per-context adaptive
-   `bitChance` (`zeroCtx[ctx]`), mirroring why pred3d's match coder has 36864
+   `bitChance` (`zeroCtx[ctx]`), mirroring why the legacy match coder has 36864
    contexts. Conditioning the whole rank on agreement-only (3 buckets) was the
    first cut and gave 0.5261; splitting out the per-context rank-0 bit →0.5135.
 2. **Context bits.** Lemire-hash of (W,D,N) → `anvilCtxBits` slot. Sweeping the
@@ -233,16 +243,46 @@ ahead. Two design choices mattered most, in order:
    20:0.4902 → 21:0.4900 (percent-2). Set to **18** (256K contexts) as the
    knee; higher only buys ~0.1% for 4–8× the model memory.
 
-Untried tuning headroom (all cheap, each likely ~0.1–0.5%): A2 bubble
-hysteresis (`+(1+hits/32)`, currently plain freq>prev); richer conditioning on
-the non-zero rank coder (`rankNz`, currently agreement-only ×3); feeding more
-neighbors into the context hash; per-role `(limit,delta)` sweep; context-list
-cap (currently 32). The speed win also leaves room to *spend* cycles on a
-fatter/mixed context. **Still gated behind `-anvil`; not yet the default** (it's
-a format change — DataType 11 — so promoting it / dropping the pred3d path is a
-separate call).
+### Next steps for anvil (prioritized; all untried, each likely ~0.1–0.5%)
 
-- [ ] **(A1) Value-context + symbol-ranking instead of a match coder (the big one).**
+Measure each at `-percent 2` then confirm at `-percent 5`; `-verify` before
+committing. The +40%/+15% speed surplus means we can afford to *spend* cycles on
+richer context. Roughly in expected-value order:
+
+- [ ] **(AN1) Richer conditioning on the non-zero rank coder.** `rankNz` is
+      currently agreement-only (3 buckets) and codes the rank *given* it's not 0 —
+      the second-most-common decision. Try conditioning it on the same/finer
+      context as the match bit (e.g. a coarse bucket of `ctx`, or solidity, or
+      `len(ctxSyms)`), or give the rank-1-vs-higher bit its own per-context
+      `bitChance` the way rank-0 got one. The rank distribution is where the
+      mismatch bits now live.
+- [ ] **(AN2) A2 bubble hysteresis.** `bumpCtx`/`bumpGlobal` currently swap on
+      plain `freq[r] > freq[r-1]`, which thrashes near-ties. AnvilPacker bubbles
+      while `freq[prev] <= freq[curr] + (1 + hits/32)` — add the `hits` counter and
+      hysteresis term so a matured context stops reordering. Should sharpen rank 0.
+- [ ] **(AN3) More / different neighbors in the context hash.** `anvilCtx` hashes
+      only W/D/N. Adding the 3 diagonals (nw/dw/dn) or the 2-back neighbors gives a
+      sharper context (legacy used 6 neighbors + modes). Watch warmup/sparsity —
+      pair with a bits re-sweep since the active-context count changes.
+- [ ] **(AN4) Per-role `(limit, delta)` sweep.** `zero{48,21}`, `exp{32,4}`,
+      `mant{16,4}` were taken straight from AnvilPacker (their probability scale,
+      not ours — ANS_M=4096). Re-sweep on our corpus; the rank-0 / context match
+      bit (`zeroCtx`, currently zero-role params) is the highest-value one to tune.
+- [ ] **(AN5) Context-list cap + insertion policy.** Cap is 32 with append-at-end,
+      freq-1 on first sight; symbols beyond the cap escape forever. Try a larger
+      cap, or seed a new entry's freq above 1, or evict the coldest instead of
+      refusing insertion.
+- [ ] **(AN6) Re-confirm `anvilCtxBits` after AN1–AN3.** The knee at 18 was found
+      with the current (W/D/N, agreement-only-rank) model; sharper contexts or a
+      different neighbor set will move it. Cheap to re-sweep.
+- [ ] **(AN7) Mix two context models (PAQ-style, cf. M8).** Once single-context
+      tuning saturates, keep a coarse and a fine context predictor for the match
+      bit and logistic-mix them — the principled ceiling, and now affordable.
+- [ ] **(AN8) Retire `3dpred.go` once anvil is comfortably ahead.** Legacy is kept
+      only for comparison (`-legacy-pred`); when the gap is decisive, drop it (and
+      the residual-profile / mode machinery) to shrink the codebase.
+
+- [x] **(A1) Value-context + symbol-ranking instead of a match coder (the big one).**
       Per voxel, AnvilPacker builds a context by **hashing the actual neighbor block IDs**
       (default 3 causal neighbors W/D/N → a 64-bit key → Lemire hash → 13-bit slot, so
       8192 contexts) and codes the block's **rank in a per-context frequency-sorted list**,
@@ -254,7 +294,7 @@ separate call).
       coder and compare bits. Contexts are **persisted across the whole region** (allocated
       once, never reset per section) — consistent with M1 and arguably the reason a fat
       value context is affordable for them.
-- [ ] **(A2) Per-context self-organizing list / "count method" MTF.** Each context keeps
+- [x] **(A2) Per-context self-organizing list / "count method" MTF.** Each context keeps
       its palette reordered so frequent symbols sit at low ranks, updated incrementally
       (no re-sort): on each hit, bump the symbol's freq and bubble it forward while
       `freq[prev] <= freq[curr] + (1 + hits/32)`. The `+(1+hits/32)` is a hysteresis term
@@ -262,20 +302,20 @@ separate call).
       small integer without an explicit candidate list — relevant to A1 and to our
       residual-tail candidate ordering (where we found fixed priority already near-optimal,
       but a self-organizing order is the adaptive alternative).
-- [ ] **(A3) FLIF "NzCoder" exp/mantissa integer coder for ranks/residuals.** Codes a
+- [x] **(A3) FLIF "NzCoder" exp/mantissa integer coder for ranks/residuals.** Codes a
       non-negative int as: a zero flag, then a unary-coded exponent `e=floor(log2(v))`,
       then `e` mantissa bits — **each bit has its own adaptive binary probability** (separate
       chance arrays for zero / exp[i] / mant[i]). This is a clean, table-free way to code an
       unbounded integer with learned per-position stats; directly applicable to our residual
       symbols (an alternative to the static-freq profile) and required by A1's rank coding.
-- [ ] **(A4) Count-limited adaptive binary estimator (= M3, with a concrete recipe).**
+- [x] **(A4) Count-limited adaptive binary estimator (= M3, with a concrete recipe).**
       Their `BitChance` updates `p += (target - p) / (count + delta)` with `count` capped at
       `limit`, so the learning rate starts fast (cold context) and settles to a fixed slow
       rate — a two-phase adapt with one counter, no dual estimator needed. They also tune
       `(limit, delta)` *per bit role* (zero=48/21, exp=32/4, mant=16/4), i.e. the zero flag
       adapts slowest/most-stable. This is a cheap, principled replacement for our
       `f0Table[n0][n1]` + halving and directly serves M3 and any binary-coder path (M8).
-- [ ] **(A5) Strip recomputable data — verify we already do.** AnvilPacker's biggest single
+- [x] **(A5) Strip recomputable data — verify we already do.** AnvilPacker's biggest single
       win is dropping **lighting + heightmaps** entirely and recomputing them from block
       data + block attributes on decode (`RepDataEncMode.Strip` when all blocks are known;
       estimates attributes via per-block light/opacity histograms when not). Our breakdown
