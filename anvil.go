@@ -325,18 +325,32 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 		predValToLocal[v] = uint16(i)
 	}
 
-	e := &anvilEnc{}
+	e := &anvilEnc{recs: make([]anvilBitRec, 0, 8192)}
 	for y := range 16 {
 		ry := baseY + y
 		for z := range 16 {
 			rz := baseZ + z
+			rowBase := ry*262144 + rz*512 + baseX
+			sectionBase := y*256 + z*16
 			for x := range 16 {
-				rx := baseX + x
-				w := getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
-				d := getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
-				n := getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
-				d2 := getVoxelGlobal(rx, ry-2, rz, height, reconstructedRegion)
-				sym := blocks[y*256+z*16+x]
+				idx := rowBase + x
+				w := uint16(0)
+				if baseX+x > 0 {
+					w = reconstructedRegion[idx-1]
+				}
+				d := uint16(0)
+				if ry > 0 {
+					d = reconstructedRegion[idx-262144]
+				}
+				n := uint16(0)
+				if rz > 0 {
+					n = reconstructedRegion[idx-512]
+				}
+				d2 := uint16(0)
+				if ry > 1 {
+					d2 = reconstructedRegion[idx-524288]
+				}
+				sym := blocks[sectionBase+x]
 				model.codeVoxelEnc(e, w, d, n, d2, sym, predValToLocal[sym])
 			}
 		}
@@ -497,18 +511,32 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 		ry := baseY + y
 		for z := range 16 {
 			rz := baseZ + z
+			rowBase := ry*262144 + rz*512 + baseX
+			sectionBase := y*256 + z*16
 			for x := range 16 {
-				rx := baseX + x
-				w := getVoxelGlobal(rx-1, ry, rz, height, reconstructedRegion)
-				dn := getVoxelGlobal(rx, ry-1, rz, height, reconstructedRegion)
-				nn := getVoxelGlobal(rx, ry, rz-1, height, reconstructedRegion)
-				d2 := getVoxelGlobal(rx, ry-2, rz, height, reconstructedRegion)
+				idx := rowBase + x
+				w := uint16(0)
+				if baseX+x > 0 {
+					w = reconstructedRegion[idx-1]
+				}
+				dn := uint16(0)
+				if ry > 0 {
+					dn = reconstructedRegion[idx-262144]
+				}
+				nn := uint16(0)
+				if rz > 0 {
+					nn = reconstructedRegion[idx-512]
+				}
+				d2 := uint16(0)
+				if ry > 1 {
+					d2 = reconstructedRegion[idx-524288]
+				}
 				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, palette)
 				if derr != nil {
 					return nil, derr
 				}
-				res[y*256+z*16+x] = sym
-				reconstructedRegion[ry*262144+rz*512+rx] = sym
+				res[sectionBase+x] = sym
+				reconstructedRegion[idx] = sym
 			}
 		}
 	}
