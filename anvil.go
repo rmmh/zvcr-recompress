@@ -332,6 +332,46 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
+			if baseX > 0 && ry > 1 && rz > 0 {
+				for x := 0; x < 16; x += 4 {
+					idx := rowBase + x
+					sym := blocks[sectionBase+x]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym])
+
+					idx++
+					sym = blocks[sectionBase+x+1]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym])
+
+					idx++
+					sym = blocks[sectionBase+x+2]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym])
+
+					idx++
+					sym = blocks[sectionBase+x+3]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym])
+				}
+				continue
+			}
 			for x := range 16 {
 				idx := rowBase + x
 				w := uint16(0)
@@ -391,57 +431,56 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 // symbol's index in the current section palette (for the region-first literal).
 func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16) {
 	ctx := anvilCtx(w, d, n, d2)
-	agr := anvilAgr(w, d, n)
 	syms := m.ctxSyms[ctx]
-
-	r := -1
-	for j, s := range syms {
-		if s == sym {
-			r = j
-			break
-		}
-	}
+	nSyms := len(syms)
 
 	// Per-context low-rank bits, then rankNz for the remaining ranks. The rankNz
 	// sentinel is the final remaining rank and means escape.
-	escape := r < 0
-	if len(syms) > 0 {
-		if r == 0 {
+	if nSyms > 0 {
+		if syms[0] == sym {
 			e.bit(&m.zeroCtx[ctx], 0, zeroLimit, zeroDelta)
 			m.bumpCtx(ctx, 0)
 			return
 		}
 		e.bit(&m.zeroCtx[ctx], 1, zeroLimit, zeroDelta)
-		if len(syms) > 1 {
-			if r == 1 {
+		if nSyms > 1 {
+			if syms[1] == sym {
 				e.bit(&m.oneCtx[ctx], 0, zeroLimit, zeroDelta)
 				m.bumpCtx(ctx, 1)
 				return
 			}
 			e.bit(&m.oneCtx[ctx], 1, zeroLimit, zeroDelta)
 		}
-		if len(syms) > 2 {
-			if r == 2 {
+		if nSyms > 2 {
+			if syms[2] == sym {
 				e.bit(&m.twoCtx[ctx], 0, zeroLimit, zeroDelta)
 				m.bumpCtx(ctx, 2)
 				return
 			}
 			e.bit(&m.twoCtx[ctx], 1, zeroLimit, zeroDelta)
 		}
-		if len(syms) > 3 {
-			if r == 3 {
+		if nSyms > 3 {
+			if syms[3] == sym {
 				e.bit(&m.threeCtx[ctx], 0, zeroLimit, zeroDelta)
 				m.bumpCtx(ctx, 3)
 				return
 			}
 			e.bit(&m.threeCtx[ctx], 1, zeroLimit, zeroDelta)
 		}
-		rnz := m.rankNz[agr*anvilLenBuckets+anvilLenBucket(len(syms))]
-		if escape {
-			if len(syms) <= 3 {
+		r := -1
+		for j := 4; j < nSyms; j++ {
+			if syms[j] == sym {
+				r = j
+				break
+			}
+		}
+		agr := anvilAgr(w, d, n)
+		rnz := m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)]
+		if r < 0 {
+			if nSyms <= 3 {
 				e.encodeInt(rnz, 0)
 			} else {
-				e.encodeInt(rnz, uint32(len(syms)-4))
+				e.encodeInt(rnz, uint32(nSyms-4))
 			}
 		} else {
 			e.encodeInt(rnz, uint32(r-4))
@@ -513,6 +552,62 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
+			if baseX > 0 && ry > 1 && rz > 0 {
+				for x := 0; x < 16; x += 4 {
+					idx := rowBase + x
+					sym, derr := model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x] = sym
+					reconstructedRegion[idx] = sym
+
+					idx++
+					sym, derr = model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x+1] = sym
+					reconstructedRegion[idx] = sym
+
+					idx++
+					sym, derr = model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x+2] = sym
+					reconstructedRegion[idx] = sym
+
+					idx++
+					sym, derr = model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x+3] = sym
+					reconstructedRegion[idx] = sym
+				}
+				continue
+			}
 			for x := range 16 {
 				idx := rowBase + x
 				w := uint16(0)
@@ -545,34 +640,35 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 
 func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []uint16) (uint16, error) {
 	ctx := anvilCtx(w, dd, n, d2)
-	agr := anvilAgr(w, dd, n)
 	syms := m.ctxSyms[ctx]
+	nSyms := len(syms)
 
-	if len(syms) > 0 {
+	if nSyms > 0 {
 		if d.bit(&m.zeroCtx[ctx], zeroLimit, zeroDelta) == 0 {
 			sym := syms[0]
 			m.bumpCtx(ctx, 0)
 			return sym, nil
 		}
-		if len(syms) > 1 && d.bit(&m.oneCtx[ctx], zeroLimit, zeroDelta) == 0 {
+		if nSyms > 1 && d.bit(&m.oneCtx[ctx], zeroLimit, zeroDelta) == 0 {
 			sym := syms[1]
 			m.bumpCtx(ctx, 1)
 			return sym, nil
 		}
-		if len(syms) > 2 && d.bit(&m.twoCtx[ctx], zeroLimit, zeroDelta) == 0 {
+		if nSyms > 2 && d.bit(&m.twoCtx[ctx], zeroLimit, zeroDelta) == 0 {
 			sym := syms[2]
 			m.bumpCtx(ctx, 2)
 			return sym, nil
 		}
-		if len(syms) > 3 && d.bit(&m.threeCtx[ctx], zeroLimit, zeroDelta) == 0 {
+		if nSyms > 3 && d.bit(&m.threeCtx[ctx], zeroLimit, zeroDelta) == 0 {
 			sym := syms[3]
 			m.bumpCtx(ctx, 3)
 			return sym, nil
 		}
-		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(len(syms))])
+		agr := anvilAgr(w, dd, n)
+		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)])
 		escapeRank := 0
-		if len(syms) > 3 {
-			escapeRank = len(syms) - 4
+		if nSyms > 3 {
+			escapeRank = nSyms - 4
 		}
 		if int(q) != escapeRank {
 			r := int(q) + 4
