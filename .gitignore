@@ -3,3 +3,7 @@
 /zvcr-recode
 /zvcr_tools
 /zvcr_tools.test
+
+# Profiling output
+cpu.prof
+*.prof
