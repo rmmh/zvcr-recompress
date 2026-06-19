@@ -824,27 +824,12 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 
 		height := sectionCount * 16
 		reconstructedRegion := make([]uint16, 512*height*512)
-		dcCounts := make([]int, 65536)
 
-		// Reusable scratch buffers for EncodeSection3DPredRegion. These are kept
-		// fully zeroed between calls (the encoder cleans up the entries it touches),
-		// so they can be shared instead of re-zeroing ~700KB per section.
 		var predSeen [65536]bool
 		var predCounts [65536]int
 		var predValToLocal [65536]uint16
 
-		// M1: persist the binary-match-coder adaptive counts across all sections
-		// in this region so each context warms up once per region instead of
-		// resetting every 4096 voxels. Constant (K==1) sections never touch these
-		// counts on either side, so encode/decode stay symmetric.
-		matchN0 := make([]uint32, matchCtxCount)
-		matchN1 := make([]uint32, matchCtxCount)
-		initMatchPriors(matchN0, matchN1)
-
-		var anvilMdl *anvilModel
-		if anvilEnabled {
-			anvilMdl = acquireAnvilModel()
-		}
+		anvilMdl := acquireAnvilModel()
 
 		// An all-air section whose causal (west/north/down) neighbor planes are
 		// also all air produces a position-independent snapshot: every voxel
@@ -866,21 +851,17 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 				origSec := originalChunk[sectionIdx]
 				var snap Snapshot
 				if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, height, cx, cz, sectionIdx) {
-					// reconstructedRegion is zero-initialized and this section's
-					// cube has never been written, so it already holds air.
 					if emptyAirSnap == nil {
-						s := EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, matchN0, matchN1)
+						s := EncodeSection3DAnvilExpected(origSec, nil, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 						emptyAirSnap = &s
 					}
 					snap = *emptyAirSnap
-				} else if anvilEnabled {
+				} else {
 					var expected []uint16
 					if supportOreHints && len(zr.OreHints[segmentIndex]) > sectionIdx {
 						expected = zr.OreHints[segmentIndex][sectionIdx]
 					}
 					snap = EncodeSection3DAnvilExpected(origSec, expected, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
-				} else {
-					snap = EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, matchN0, matchN1)
 				}
 				deltaSections[sectionIdx] = []Snapshot{snap}
 			}
@@ -1074,18 +1055,6 @@ func allZeroU16(s []uint16) bool {
 	return allZeroU16SIMD(s)
 }
 
-func UnpackSnapshotRegion(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int, cx, cz, secIdx int, reconstructedRegion []uint16, height int, valToLocal *[65536]uint16, matchN0, matchN1 []uint32) ([]uint16, error) {
-	if version >= 5 && snap.DataType == 0 {
-		res := make([]uint16, length)
-		for k := range res {
-			res[k] = snap.SingleValue
-		}
-		return res, nil
-	}
-
-	return DecodeSection3DPredRegion(snap, paletteTable, length, cx, cz, secIdx, reconstructedRegion, height, valToLocal, matchN0, matchN1)
-}
-
 func pack(unpacked []uint16, bits int, palette []uint16, direct bool) []uint64 {
 	valuesPerLong := 64 / bits
 	numCells := (len(unpacked) + valuesPerLong - 1) / valuesPerLong
@@ -1245,26 +1214,8 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 		height := sectionCount * 16
 		reconstructedRegion := make([]uint16, 512*height*512)
 
-		var valToLocal [65536]uint16
-		for i := range valToLocal {
-			valToLocal[i] = 0xFFFF
-		}
-
-		// M1: persist the binary-match-coder counts across sections, mirroring the
-		// encoder. Constant sections and the empty-air fast path never touch these.
-		matchN0 := make([]uint32, matchCtxCount)
-		matchN1 := make([]uint32, matchCtxCount)
-		initMatchPriors(matchN0, matchN1)
-
-		// Anvil rank-codec state persists across the region, mirroring the
-		// encoder. Allocated whenever any DataType-11 section may appear; constant
-		// (DataType-10) sections never touch it, so it stays symmetric.
 		anvilMdl := acquireAnvilModel()
 
-		// Empty-air fast path: most sections are empty sky encoded with a
-		// single shared snapshot that always decodes to all-air when the
-		// causal neighbors are air. Decode it once, then reuse the result for
-		// byte-identical snapshots instead of re-running the per-voxel loop.
 		var emptyAirPacked []uint64
 		var emptyAirPalIdx uint32
 		haveEmptyAir := false
@@ -1285,7 +1236,6 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 				if snap.DataType == 10 && haveEmptyAir && snap.PaletteIndex == emptyAirPalIdx &&
 					uint64SliceEqual(snap.PackedData, emptyAirPacked) &&
 					causalNeighborsAir(reconstructedRegion, height, cx, cz, secIdx) {
-					// All-air, and reconstructedRegion already holds air here.
 					allBlocks[segmentIdx][secIdx] = make([]uint16, 4096)
 					continue
 				}
@@ -1298,8 +1248,36 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 						expected = zr.OreHints[segmentIdx][secIdx]
 					}
 					unpacked, err = DecodeSection3DAnvilExpected(snap, expected, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, height, anvilMdl)
+				} else if snap.DataType == 10 {
+					palEntry := zr.PaletteTable[snap.PaletteIndex]
+					palette := palEntry.Atoms
+					if len(palette) == 0 && palEntry.Length > 256 {
+						raw := palEntry.RawBytes
+						palette = make([]uint16, len(raw)/2)
+						for i := range palette {
+							palette[i] = binary.LittleEndian.Uint16(raw[i*2 : (i+1)*2])
+						}
+					}
+					val := uint16(0)
+					if len(palette) > 0 {
+						val = palette[0]
+					}
+					unpacked = make([]uint16, 4096)
+					for i := range unpacked {
+						unpacked[i] = val
+					}
+					for y := range 16 {
+						ry := secIdx*16 + y
+						for z := range 16 {
+							rz := cz*16 + z
+							base := ry*262144 + rz*512 + cx*16
+							for x := range 16 {
+								reconstructedRegion[base+x] = val
+							}
+						}
+					}
 				} else {
-					unpacked, err = UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal, matchN0, matchN1)
+					return allBlocks, fmt.Errorf("unknown DataType %d in version-9 section", snap.DataType)
 				}
 				if err != nil {
 					return allBlocks, err
@@ -1311,21 +1289,6 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 					emptyAirPacked = snap.PackedData
 					emptyAirPalIdx = snap.PaletteIndex
 					haveEmptyAir = true
-				}
-
-				// Copy to reconstructed cache if not already done by DecodeSection3DPredRegion
-				if snap.DataType != 10 {
-					for y := range 16 {
-						for z := range 16 {
-							for x := range 16 {
-								val := unpacked[y*256+z*16+x]
-								rx := cx*16 + x
-								ry := secIdx*16 + y
-								rz := cz*16 + z
-								reconstructedRegion[ry*262144+rz*512+rx] = val
-							}
-						}
-					}
 				}
 			}
 		}

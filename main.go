@@ -68,7 +68,6 @@ func main() {
 	verifyFlag := flag.Bool("verify", false, "verify roundtrip correctness")
 	zstdLevelFlag := flag.Int("zstd-level", 19, "zstd compression level (1-22)")
 	cpuprofile := flag.String("cpuprofile", "", "write cpu profile to file")
-	legacyPredFlag := flag.Bool("legacy-pred", false, "use the legacy predict+match+residual codec instead of the default rank codec")
 	benchFlag := flag.Bool("bench", false, "benchmark encode/decode block speeds separately")
 	stripTreesFlag := flag.Bool("strip-trees", false, "DESTRUCTIVE measurement: replace trees (logs/wood/leaves) with air before encoding")
 	stripOresFlag := flag.Bool("strip-ores", false, "DESTRUCTIVE measurement: replace ore bodies with the block below them before encoding")
@@ -93,9 +92,6 @@ func main() {
 	}
 	stripTrees = *stripTreesFlag
 	stripOres = *stripOresFlag
-	// The AnvilPacker-style rank codec (anvil.go) is the default version-9 block
-	// codec; -legacy-pred selects the old predict+match+residual path.
-	anvilEnabled = *pred3DFlag && !*legacyPredFlag
 
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
@@ -344,10 +340,6 @@ func runDump(files []string, pred3d bool, debug map[string]bool) {
 }
 
 func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug map[string]bool, zstdLevel zstd.EncoderLevel) {
-	pred3dModeCounts = [NUM_MODES]int{}
-	pred3dVoxelMatch = 0
-	pred3dVoxelMismatch = 0
-
 	var originalSizes []float64
 	var recompressedSizes []float64
 	var ratios []float64
@@ -549,35 +541,6 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 
 	if debug["orefit"] {
 		printOreFitSummary()
-	}
-
-	if isDebug("pred3d") {
-		fmt.Printf("\n--- 3D Prediction Statistics ---\n")
-		fmt.Printf("  - Residual Power Exponent: %.2f\n", ResidualPowerExponent)
-		totalModes := 0
-		for i := range NUM_MODES {
-			totalModes += pred3dModeCounts[i]
-		}
-		modeNames := []string{
-			"DC", "West", "North", "Down", "Majority",
-			"Horiz-Planar", "Horiz-Majority", "Vert-X-Planar", "Vert-Z-Planar",
-		}
-		for i := range NUM_MODES {
-			pct := 0.0
-			if totalModes > 0 {
-				pct = float64(pred3dModeCounts[i]) * 100.0 / float64(totalModes)
-			}
-			fmt.Printf("  - Mode %d (%s): %d (%.2f%%)\n", i, modeNames[i], pred3dModeCounts[i], pct)
-		}
-		totalVoxels := pred3dVoxelMatch + pred3dVoxelMismatch
-		matchPct := 0.0
-		if totalVoxels > 0 {
-			matchPct = float64(pred3dVoxelMatch) * 100.0 / float64(totalVoxels)
-		}
-		fmt.Printf("  - Matches: %d / %d (%.2f%%)\n", pred3dVoxelMatch, totalVoxels, matchPct)
-		fmt.Printf("  - Mismatches (residuals): %d (%.2f%%)\n", pred3dVoxelMismatch, 100.0-matchPct)
-
-		fmt.Printf("\n")
 	}
 
 	if stripTrees || stripOres {

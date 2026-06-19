@@ -1,13 +1,10 @@
 package main
 
-// AnvilPacker-style block codec (experimental, -anvil). Instead of a
-// predict + match-flag + residual pipeline, every voxel is coded as the rank
-// of its block value within a per-context self-organizing symbol list, with
-// the rank coded by a FLIF-style exp/mantissa integer coder whose every bit has
-// its own count-limited adaptive probability. See todo.md "Ideas from
-// AnvilPacker" (A1-A4). This is a parallel codec gated behind -anvil so it can
-// be measured against the pred3d path; non-constant sections it produces use
-// DataType 11, constant (K==1) sections still use the shared DataType-10 path.
+// AnvilPacker-style block codec. Every voxel is coded as the rank of its
+// block value within a per-context self-organizing symbol list, with the rank
+// coded by a FLIF-style exp/mantissa integer coder whose every bit has its own
+// count-limited adaptive probability. Non-constant sections use DataType 11,
+// constant (K==1) sections use DataType 10.
 
 import (
 	"encoding/binary"
@@ -18,9 +15,6 @@ import (
 	"unsafe"
 )
 
-// anvilEnabled switches the region block codec to the experimental
-// AnvilPacker-style rank coder (set from the -anvil flag).
-var anvilEnabled bool
 
 const (
 	anvilCtxBits    = 22
@@ -948,4 +942,33 @@ func (m *anvilModel) codeVoxelDecExpected(d *anvilDec, w, dd, n, d2, expected ui
 		}
 	}
 	return m.codeVoxelDec(d, w, dd, n, d2, palette)
+}
+
+func packBytesToUint64(b []byte) []uint64 {
+	n := (len(b) + 7) / 8
+	res := make([]uint64, n)
+	for i := range b {
+		res[i/8] |= uint64(b[i]) << (8 * (i % 8))
+	}
+	return res
+}
+
+func unpackBytesFromUint64(pd []uint64, byteLen int) []byte {
+	res := make([]byte, byteLen)
+	for i := range byteLen {
+		res[i] = byte((pd[i/8] >> (8 * (i % 8))) & 0xff)
+	}
+	return res
+}
+
+func isAirSection(blocks []uint16) bool {
+	return allZeroU16SIMD(blocks)
+}
+
+func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int) bool {
+	baseX := cx * 16
+	baseY := secIdx * 16
+	baseZ := cz * 16
+	_ = height
+	return causalNeighborsAirSIMD(reconstructedRegion, baseX, baseY, baseZ)
 }

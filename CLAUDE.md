@@ -1,22 +1,13 @@
 # zvcr_tools — working notes
 
 Minecraft region (`.zvcr3`) recompression, ANS format version 9 (enabled with
-`-pred3d`). The **default block codec is the AnvilPacker-style rank coder**
-(`anvil.go`): per voxel it hashes the 3 causal neighbors into a context and codes
-the block's rank in a per-context self-organizing symbol list, with a FLIF
-exp/mantissa integer coder over count-limited adaptive bits — no prediction modes,
-no match flag, no residual. Non-constant sections are DataType 11; constant (K==1)
-sections are shared DataType-10 bare palette refs. It beats the legacy codec on
-ratio (0.4898 vs 0.4903 at -percent 5) and is ~40% faster to encode / ~15% faster
-to decode. See the "Ideas from AnvilPacker" section of `todo.md` for the design
-and tuning history.
-
-The **legacy codec** (`-legacy-pred`, code in `3dpred.go`) is the old path: 3D
-context-adaptive prediction over 16×16×16 sections + a binary match coder + a
-residual coder, all rANS-coded. Still present for comparison; the decoder picks
-the codec per section from the DataType (11 = rank, 10 = legacy/constant), so the
-format is self-describing and `-legacy-pred` only affects the encoder. The region
-encode/decode loops in `zvcr.go` dispatch between the two.
+`-pred3d`). The **block codec is the AnvilPacker-style rank coder** (`anvil.go`):
+per voxel it hashes the 3 causal neighbors into a context and codes the block's
+rank in a per-context self-organizing symbol list, with a FLIF exp/mantissa
+integer coder over count-limited adaptive bits. Non-constant sections are
+DataType 11; constant (K==1) sections are DataType-10 bare palette refs. See
+the "Ideas from AnvilPacker" section of `todo.md` for the design and tuning
+history.
 
 ## Measuring an optimization (ratio and/or speed)
 
@@ -53,11 +44,11 @@ go test .
 - `-verify` does a full encode→decode roundtrip and prints `VERIFICATION FAILED: N
   mismatches` to **stderr** on any mismatch. No such line = lossless. Capture stderr
   (`2>&1`) and grep for `fail`.
-- `go test .` runs the unit roundtrip (`TestRegion3DPredRoundtrip`). Note its palette
+- `go test .` runs the unit roundtrip (`TestRegionAnvilRoundtrip`). Note its palette
   is tiny, so it can pass while real data fails — `-verify` is the real gate.
 - Encoder and decoder must stay bit-symmetric. Any value used to pick a context or
   build a residual mapping **must be reconstructible from causal data on the decode
-  side** (e.g. the decoder doesn't know a non-DC sub-block's `dcVal`).
+  side**.
 
 ### 4. Speed (when that's the goal)
 
@@ -71,19 +62,12 @@ encode and decode, so wall time covers both; isolate with the profile if needed.
 
 ### 5. Instrumenting distributions
 
-To understand where bits go, temporarily add global counters in `3dpred.go` and print
-them from the `isDebug("pred3d")` block in `main.go`, run with
-`-debug pred3d`, then **revert the instrumentation** (`git checkout`) before the real
-change. This is how the residual/candidate/agreement distributions were measured.
+To understand where bits go, temporarily add global counters in `anvil.go` and
+print them with `-debug pred3d`, then **revert the instrumentation**
+(`git checkout`) before the real change.
 
 ## Constraints / conventions
 
 - **Never regress the ratio** to gain speed (and vice-versa) without explicit say-so.
   Even ~0.2% counts. Re-check at `-percent 2` and confirm at higher percent.
 - Commit after each verified improvement, with the before→after ratio in the message.
-- Tuning knobs worth re-sweeping after any change to the residual mapping:
-  `ResidualPowerExponent`/profile shape, the match-coder count cap (currently 128),
-  and the context layout.
-- Adding match-coder contexts has repeatedly *hurt* (sparsity: counts reset per
-  section and finer contexts don't warm up). The wins have come from better
-  *residual* modeling, not more match contexts.
