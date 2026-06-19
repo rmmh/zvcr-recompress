@@ -120,7 +120,7 @@ func fitOreParamRecords(hints *[1024][][]uint16, bc *blockClass, sectionCount in
 			voxels[i] = [3]int{v.x, v.y, v.z}
 		}
 		fit := FitOreBlob(voxels, c.size)
-		rec := quantizeOreFit(c.atom, c.size, fit)
+		rec := refineOreParamRecord(c.voxels, quantizeOreFit(c.atom, c.size, fit))
 		rendered := renderOreParamRecord(rec)
 		if len(rendered) == 0 {
 			continue
@@ -159,6 +159,29 @@ func oreParamJaccard(actual []oreHintVoxel, rendered [][3]int) float64 {
 	return float64(inter) / float64(union)
 }
 
+func oreParamJaccardSet(actual map[uint64]bool, rendered [][3]int) float64 {
+	if len(actual) == 0 && len(rendered) == 0 {
+		return 1
+	}
+	seen := make(map[uint64]bool, len(rendered))
+	inter := 0
+	for _, v := range rendered {
+		k := oreHintCoordPos(v[0], v[1], v[2])
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		if actual[k] {
+			inter++
+		}
+	}
+	union := len(actual) + len(seen) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
 func quantizeOreFit(atom uint16, size int, fit FittedOreParams) oreParamRecord {
 	levels := 1 << oreParamDirBits
 	dir := fit.Dir
@@ -182,8 +205,8 @@ func quantizeOreFit(atom uint16, size int, fit FittedOreParams) oreParamRecord {
 		QY:    int16(math.Round(fit.OriginY * oreParamCoordSub)),
 		QZ:    int16(math.Round(fit.OriginZ * oreParamCoordSub)),
 		Dir:   uint8(dirIdx),
-		YOff0: int8(clampInt(fit.YOff0, -2, 2)),
-		YOff1: int8(clampInt(fit.YOff1, -2, 2)),
+		YOff0: int8(clampInt(fit.YOff0, -2, 0)),
+		YOff1: int8(clampInt(fit.YOff1, -2, 0)),
 		Noise: make([]uint8, size),
 	}
 	nLevels := (1 << oreParamNoiseBits) - 1
@@ -202,6 +225,91 @@ func quantizeOreFit(atom uint16, size int, fit FittedOreParams) oreParamRecord {
 		rec.Noise[i] = uint8(q)
 	}
 	return rec
+}
+
+func refineOreParamRecord(actual []oreHintVoxel, rec oreParamRecord) oreParamRecord {
+	actualSet := make(map[uint64]bool, len(actual))
+	for _, v := range actual {
+		actualSet[oreHintCoordPos(v.x, v.y, v.z)] = true
+	}
+
+	best := rec
+	bestScore := oreParamJaccardSet(actualSet, renderOreParamRecord(best))
+	try := func(cand oreParamRecord) {
+		score := oreParamJaccardSet(actualSet, renderOreParamRecord(cand))
+		if score > bestScore {
+			best = cand
+			bestScore = score
+		}
+	}
+
+	// Encoder-only local refinement of the serialized, quantized record.
+	// The decoder still renders exactly these fields with no extra search.
+	for _, dx := range []int16{-1, 0, 1} {
+		for _, dy := range []int16{-1, 0, 1} {
+			for _, dz := range []int16{-1, 0, 1} {
+				if dx == 0 && dy == 0 && dz == 0 {
+					continue
+				}
+				cand := best
+				cand.QX += dx
+				cand.QY += dy
+				cand.QZ += dz
+				try(cand)
+			}
+		}
+	}
+
+	dirLevels := 1 << oreParamDirBits
+	for _, dd := range []int{-2, -1, 1, 2} {
+		cand := best
+		cand.Dir = uint8((int(cand.Dir) + dd + dirLevels) % dirLevels)
+		try(cand)
+	}
+
+	for y0 := int8(-2); y0 <= 0; y0++ {
+		for y1 := int8(-2); y1 <= 0; y1++ {
+			if y0 == best.YOff0 && y1 == best.YOff1 {
+				continue
+			}
+			cand := best
+			cand.YOff0 = y0
+			cand.YOff1 = y1
+			try(cand)
+		}
+	}
+
+	for _, span := range [][2]int{{0, len(best.Noise)}, {0, len(best.Noise) / 3}, {len(best.Noise) / 3, 2 * len(best.Noise) / 3}, {2 * len(best.Noise) / 3, len(best.Noise)}} {
+		for _, dq := range []int{-1, 1} {
+			cand := best
+			cand.Noise = shiftedOreNoise(best.Noise, span[0], span[1], dq)
+			try(cand)
+		}
+	}
+
+	return best
+}
+
+func shiftedOreNoise(noise []uint8, start, end, delta int) []uint8 {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(noise) {
+		end = len(noise)
+	}
+	out := append([]uint8(nil), noise...)
+	limit := int((1 << oreParamNoiseBits) - 1)
+	for i := start; i < end; i++ {
+		q := int(out[i]) + delta
+		if q < 0 {
+			q = 0
+		}
+		if q > limit {
+			q = limit
+		}
+		out[i] = uint8(q)
+	}
+	return out
 }
 
 func renderOreParamRecords(records []oreParamRecord, sectionCount int) [1024][][]uint16 {

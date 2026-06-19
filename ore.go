@@ -145,7 +145,7 @@ func GenerateOreBlob(ot OreType, originX, originY, originZ int, rng *rand.Rand) 
 		n := rng.Float64()
 		noise[i] = n
 		rr := n * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t) + 1.0) * rr + 1.0) / 2.0
+		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{cx, cy, cz, r}
 	}
 
@@ -497,7 +497,7 @@ func generateBlobFromParams(size int, dir float64, yOff0, yOff1 int, uniformNois
 		cy := lerp(t, y0, y1)
 		cz := lerp(t, z0, z1)
 		rr := uniformNoise * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t) + 1.0) * rr + 1.0) / 2.0
+		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{cx, cy, cz, r}
 	}
 
@@ -701,7 +701,7 @@ func FitOreBlob(voxels [][3]int, size int) FittedOreParams {
 
 	// For each sphere, collect the max perpendicular distance of voxels in its bin.
 	binMaxPerp := make([]float64, size)
-	binMaxY := make([]float64, size)    // track max |y - cy_at_t| for Y radius too
+	binMaxY := make([]float64, size) // track max |y - cy_at_t| for Y radius too
 	binCounts := make([]int, size)
 
 	for _, p := range projs {
@@ -735,7 +735,7 @@ func FitOreBlob(voxels [][3]int, size int) FittedOreParams {
 
 	for i := range size {
 		t := float64(i) / float64(size)
-		sinTerm := math.Sin(math.Pi * t) + 1.0
+		sinTerm := math.Sin(math.Pi*t) + 1.0
 
 		// Observed radius ≈ max(perpDist, yDist) + 0.5 (voxel center offset).
 		// The sphere test is dist < r with dist measured from voxel center,
@@ -770,6 +770,585 @@ func FitOreBlob(voxels [][3]int, size int) FittedOreParams {
 	}
 }
 
+// FitOreBlobRefined recovers OreFeature parameters and locally optimizes the
+// full-precision rendered shape against the observed voxel set.
+func FitOreBlobRefined(voxels [][3]int, size int) FittedOreParams {
+	base := FitOreBlob(voxels, size)
+	if len(voxels) == 0 {
+		return base
+	}
+
+	scorer := newOreFitScorer(voxels, size)
+	best := base
+	bestScore := scorer.score(best)
+	try := func(cand FittedOreParams) {
+		cand.Noise = estimateOreNoiseForFrame(voxels, size, cand)
+		score := scorer.score(cand)
+		if score > bestScore {
+			best = cand
+			bestScore = score
+		}
+	}
+
+	for _, ox := range nearbyInts(base.OriginX, 2) {
+		for _, oy := range nearbyInts(base.OriginY, 4) {
+			for _, oz := range nearbyInts(base.OriginZ, 2) {
+				for y0 := -2; y0 <= 0; y0++ {
+					for y1 := -2; y1 <= 0; y1++ {
+						cand := best
+						cand.OriginX = float64(ox)
+						cand.OriginY = float64(oy)
+						cand.OriginZ = float64(oz)
+						cand.YOff0 = y0
+						cand.YOff1 = y1
+						try(cand)
+					}
+				}
+			}
+		}
+	}
+
+	for _, step := range []float64{math.Pi / 128, math.Pi / 512, math.Pi / 2048} {
+		for improved := true; improved; {
+			improved = false
+			for _, delta := range []float64{-step, step} {
+				cand := best
+				cand.Dir = normalizeOreDir(best.Dir + delta)
+				prev := bestScore
+				try(cand)
+				if bestScore > prev {
+					improved = true
+				}
+			}
+		}
+	}
+
+	safe := best
+	safe.Noise = estimateOreSafeMaxNoiseForFrameScorer(size, best, scorer)
+	if score := scorer.score(safe); score > bestScore {
+		best = safe
+		bestScore = score
+	}
+	best = refineOreFrameWithSafeNoise(voxels, size, best, &bestScore, scorer)
+	best = refineOreDirGridWithSafeNoise(voxels, size, best, &bestScore, scorer)
+	if size <= 20 {
+		best = refineOreSmallFrameGridWithSafeNoise(voxels, size, best, &bestScore, scorer)
+	}
+	return best
+}
+
+func nearbyInts(center float64, radius int) []int {
+	mid := int(math.Round(center))
+	out := make([]int, 0, radius*2+1)
+	for v := mid - radius; v <= mid+radius; v++ {
+		out = append(out, v)
+	}
+	return out
+}
+
+func normalizeOreDir(dir float64) float64 {
+	for dir < 0 {
+		dir += math.Pi
+	}
+	for dir >= math.Pi {
+		dir -= math.Pi
+	}
+	return dir
+}
+
+func estimateOreNoiseForFrame(voxels [][3]int, size int, p FittedOreParams) []float64 {
+	spreadXY := float64(size) / 8.0
+	lineDir := [2]float64{math.Sin(p.Dir), math.Cos(p.Dir)}
+	binMax := make([]float64, size)
+	binCounts := make([]int, size)
+
+	for _, v := range voxels {
+		dx := float64(v[0]) + 0.5 - p.OriginX
+		dz := float64(v[2]) + 0.5 - p.OriginZ
+		along := dx*lineDir[0] + dz*lineDir[1]
+		tMC := 0.5
+		if spreadXY > 0.01 {
+			tMC = (1.0 - along/spreadXY) / 2.0
+		}
+		idx := clampInt(int(math.Round(tMC*float64(size))), 0, size-1)
+		t := float64(idx) / float64(size)
+		cx := lerp(t, p.OriginX+lineDir[0]*spreadXY, p.OriginX-lineDir[0]*spreadXY)
+		cy := lerp(t, p.OriginY+float64(p.YOff0), p.OriginY+float64(p.YOff1))
+		cz := lerp(t, p.OriginZ+lineDir[1]*spreadXY, p.OriginZ-lineDir[1]*spreadXY)
+		xd := float64(v[0]) + 0.5 - cx
+		yd := float64(v[1]) + 0.5 - cy
+		zd := float64(v[2]) + 0.5 - cz
+		d := math.Sqrt(xd*xd + yd*yd + zd*zd)
+		if d > binMax[idx] {
+			binMax[idx] = d
+		}
+		binCounts[idx]++
+	}
+
+	noise := make([]float64, size)
+	for i := range noise {
+		t := float64(i) / float64(size)
+		sinTerm := math.Sin(math.Pi*t) + 1.0
+		r := binMax[i] + 1e-6
+		if binCounts[i] == 0 {
+			r = 0.5
+		}
+		n := ((2*r - 1) / sinTerm) * 16.0 / float64(size)
+		if n < 0 {
+			n = 0
+		}
+		if n > 1 {
+			n = 1
+		}
+		noise[i] = n
+	}
+	return noise
+}
+
+func estimateOreSafeMaxNoiseForFrame(voxels [][3]int, size int, p FittedOreParams) []float64 {
+	return estimateOreSafeMaxNoiseForFrameScorer(size, p, newOreFitScorer(voxels, size))
+}
+
+func estimateOreSafeMaxNoiseForFrameScorer(size int, p FittedOreParams, scorer *oreFitScorer) []float64 {
+	minX := scorer.actualMinX - 2
+	minY := scorer.actualMinY - 2
+	minZ := scorer.actualMinZ - 2
+	maxX := scorer.actualMaxX + 2
+	maxY := scorer.actualMaxY + 2
+	maxZ := scorer.actualMaxZ + 2
+
+	noise := make([]float64, size)
+	for i, c := range oreSphereCenters(p, size) {
+		t := float64(i) / float64(size)
+		sinTerm := math.Sin(math.Pi*t) + 1.0
+		maxRadius := (sinTerm*float64(size)/16.0 + 1.0) / 2.0
+		safeRadius2 := maxRadius * maxRadius
+		for x := minX; x <= maxX; x++ {
+			for y := minY; y <= maxY; y++ {
+				row := ((y-scorer.minY)*scorer.dz + (minZ - scorer.minZ)) * scorer.dx
+				for z := minZ; z <= maxZ; z++ {
+					if scorer.actual[row+(z-minZ)*scorer.dx+(x-scorer.minX)] {
+						continue
+					}
+					dx := float64(x) + 0.5 - c[0]
+					dy := float64(y) + 0.5 - c[1]
+					dz := float64(z) + 0.5 - c[2]
+					d2 := dx*dx + dy*dy + dz*dz
+					if d2 < safeRadius2 {
+						safeRadius2 = d2
+					}
+				}
+			}
+		}
+		r := math.Sqrt(safeRadius2) - 1e-6
+		if r < 0.5 {
+			r = 0.5
+		}
+		n := ((2*r - 1) / sinTerm) * 16.0 / float64(size)
+		if n < 0 {
+			n = 0
+		}
+		if n > 1 {
+			n = 1
+		}
+		noise[i] = n
+	}
+	return noise
+}
+
+func refineOreFrameWithSafeNoise(voxels [][3]int, size int, p FittedOreParams, bestScore *float64, scorer *oreFitScorer) FittedOreParams {
+	best := p
+	try := func(cand FittedOreParams) bool {
+		cand.Noise = estimateOreSafeMaxNoiseForFrameScorer(size, cand, scorer)
+		score := scorer.score(cand)
+		if score > *bestScore {
+			best = cand
+			*bestScore = score
+			return true
+		}
+		return false
+	}
+
+	for _, step := range []float64{math.Pi / 256, math.Pi / 1024, math.Pi / 4096, math.Pi / 16384} {
+		for improved := true; improved; {
+			improved = false
+			for _, delta := range []float64{-step, step} {
+				cand := best
+				cand.Dir = normalizeOreDir(best.Dir + delta)
+				if try(cand) {
+					improved = true
+				}
+			}
+		}
+	}
+
+	for _, oy := range nearbyInts(best.OriginY, 1) {
+		for y0 := -2; y0 <= 0; y0++ {
+			for y1 := -2; y1 <= 0; y1++ {
+				cand := best
+				cand.OriginY = float64(oy)
+				cand.YOff0 = y0
+				cand.YOff1 = y1
+				try(cand)
+			}
+		}
+	}
+
+	return best
+}
+
+func refineOreDirGridWithSafeNoise(voxels [][3]int, size int, p FittedOreParams, bestScore *float64, scorer *oreFitScorer) FittedOreParams {
+	best := p
+	center := p.Dir
+	step := math.Pi / 2048
+	for i := -32; i <= 32; i++ {
+		cand := best
+		cand.Dir = normalizeOreDir(center + float64(i)*step)
+		cand.Noise = estimateOreSafeMaxNoiseForFrameScorer(size, cand, scorer)
+		score := scorer.score(cand)
+		if score > *bestScore {
+			best = cand
+			*bestScore = score
+		}
+	}
+	return best
+}
+
+func refineOreSmallFrameGridWithSafeNoise(voxels [][3]int, size int, p FittedOreParams, bestScore *float64, scorer *oreFitScorer) FittedOreParams {
+	if *bestScore == 1 {
+		return p
+	}
+	best := p
+	try := func(cand FittedOreParams) {
+		cand.Noise = estimateOreSafeMaxNoiseForFrameScorer(size, cand, scorer)
+		score := scorer.score(cand)
+		if score > *bestScore {
+			best = cand
+			*bestScore = score
+		}
+	}
+
+	for _, dir := range oreDirWindow(best.Dir, 128, math.Pi/2048) {
+		cand := best
+		cand.Dir = dir
+		try(cand)
+		if *bestScore == 1 {
+			return best
+		}
+	}
+
+	for _, oy := range nearbyInts(best.OriginY, 4) {
+		for y0 := -2; y0 <= 0; y0++ {
+			for y1 := -2; y1 <= 0; y1++ {
+				for _, dir := range oreDirWindow(best.Dir, 128, math.Pi/2048) {
+					cand := best
+					cand.OriginY = float64(oy)
+					cand.Dir = dir
+					cand.YOff0 = y0
+					cand.YOff1 = y1
+					try(cand)
+					if *bestScore == 1 {
+						return best
+					}
+				}
+			}
+		}
+	}
+
+	for _, ox := range nearbyInts(best.OriginX, 2) {
+		for _, oy := range nearbyInts(best.OriginY, 4) {
+			for _, oz := range nearbyInts(best.OriginZ, 2) {
+				for y0 := -2; y0 <= 0; y0++ {
+					for y1 := -2; y1 <= 0; y1++ {
+						for _, dir := range oreDirGrid(128) {
+							cand := best
+							cand.OriginX = float64(ox)
+							cand.OriginY = float64(oy)
+							cand.OriginZ = float64(oz)
+							cand.Dir = dir
+							cand.YOff0 = y0
+							cand.YOff1 = y1
+							try(cand)
+							if *bestScore == 1 {
+								return best
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return best
+}
+
+func oreDirWindow(center float64, radius int, step float64) []float64 {
+	dirs := make([]float64, 0, radius*2+1)
+	for i := -radius; i <= radius; i++ {
+		dirs = append(dirs, normalizeOreDir(center+float64(i)*step))
+	}
+	return dirs
+}
+
+func oreDirGrid(n int) []float64 {
+	dirs := make([]float64, n)
+	for i := range dirs {
+		dirs[i] = (float64(i) + 0.5) * math.Pi / float64(n)
+	}
+	return dirs
+}
+
+func oreSphereCenters(p FittedOreParams, size int) [][3]float64 {
+	spreadXY := float64(size) / 8.0
+	x0 := p.OriginX + math.Sin(p.Dir)*spreadXY
+	x1 := p.OriginX - math.Sin(p.Dir)*spreadXY
+	z0 := p.OriginZ + math.Cos(p.Dir)*spreadXY
+	z1 := p.OriginZ - math.Cos(p.Dir)*spreadXY
+	y0 := p.OriginY + float64(p.YOff0)
+	y1 := p.OriginY + float64(p.YOff1)
+	centers := make([][3]float64, size)
+	for i := range size {
+		t := float64(i) / float64(size)
+		centers[i] = [3]float64{lerp(t, x0, x1), lerp(t, y0, y1), lerp(t, z0, z1)}
+	}
+	return centers
+}
+
+type oreFitScorer struct {
+	actualCount      int
+	minX, minY, minZ int
+	dx, dy, dz       int
+	actualMinX       int
+	actualMaxX       int
+	actualMinY       int
+	actualMaxY       int
+	actualMinZ       int
+	actualMaxZ       int
+	actual           []bool
+	marks            []uint32
+	stamp            uint32
+}
+
+func newOreFitScorer(voxels [][3]int, size int) *oreFitScorer {
+	minX, maxX := voxels[0][0], voxels[0][0]
+	minY, maxY := voxels[0][1], voxels[0][1]
+	minZ, maxZ := voxels[0][2], voxels[0][2]
+	for _, v := range voxels {
+		if v[0] < minX {
+			minX = v[0]
+		}
+		if v[0] > maxX {
+			maxX = v[0]
+		}
+		if v[1] < minY {
+			minY = v[1]
+		}
+		if v[1] > maxY {
+			maxY = v[1]
+		}
+		if v[2] < minZ {
+			minZ = v[2]
+		}
+		if v[2] > maxZ {
+			maxZ = v[2]
+		}
+	}
+	pad := int(math.Ceil(float64(size)/8.0)) + 8
+	minX -= pad
+	minY -= pad
+	minZ -= pad
+	maxX += pad
+	maxY += pad
+	maxZ += pad
+	dx := maxX - minX + 1
+	dy := maxY - minY + 1
+	dz := maxZ - minZ + 1
+	s := &oreFitScorer{
+		actualCount: len(voxels),
+		minX:        minX,
+		minY:        minY,
+		minZ:        minZ,
+		dx:          dx,
+		dy:          dy,
+		dz:          dz,
+		actualMinX:  minX + pad,
+		actualMaxX:  maxX - pad,
+		actualMinY:  minY + pad,
+		actualMaxY:  maxY - pad,
+		actualMinZ:  minZ + pad,
+		actualMaxZ:  maxZ - pad,
+		actual:      make([]bool, dx*dy*dz),
+		marks:       make([]uint32, dx*dy*dz),
+	}
+	for _, v := range voxels {
+		s.actual[s.index(v[0], v[1], v[2])] = true
+	}
+	return s
+}
+
+func (s *oreFitScorer) index(x, y, z int) int {
+	return ((y-s.minY)*s.dz+(z-s.minZ))*s.dx + (x - s.minX)
+}
+
+func (s *oreFitScorer) inBounds(x, y, z int) bool {
+	return x >= s.minX && x < s.minX+s.dx &&
+		y >= s.minY && y < s.minY+s.dy &&
+		z >= s.minZ && z < s.minZ+s.dz
+}
+
+func (s *oreFitScorer) score(p FittedOreParams) float64 {
+	s.stamp++
+	if s.stamp == 0 {
+		for i := range s.marks {
+			s.marks[i] = 0
+		}
+		s.stamp = 1
+	}
+
+	type sphere struct{ cx, cy, cz, r float64 }
+	size := len(p.Noise)
+	centers := oreSphereCenters(p, size)
+	spheres := make([]sphere, size)
+	for i, c := range centers {
+		t := float64(i) / float64(size)
+		rr := p.Noise[i] * float64(size) / 16.0
+		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
+		spheres[i] = sphere{c[0], c[1], c[2], r}
+	}
+
+	for i := 0; i < size-1; i++ {
+		if spheres[i].r <= 0 {
+			continue
+		}
+		for j := i + 1; j < size; j++ {
+			if spheres[j].r <= 0 {
+				continue
+			}
+			dx := spheres[i].cx - spheres[j].cx
+			dy := spheres[i].cy - spheres[j].cy
+			dz := spheres[i].cz - spheres[j].cz
+			dr := spheres[i].r - spheres[j].r
+			if dr*dr > dx*dx+dy*dy+dz*dz {
+				if dr > 0 {
+					spheres[j].r = -1
+				} else {
+					spheres[i].r = -1
+				}
+			}
+		}
+	}
+
+	rendered := 0
+	inter := 0
+	for _, sp := range spheres {
+		if sp.r < 0 {
+			continue
+		}
+		xMin := int(math.Floor(sp.cx - sp.r))
+		xMax := int(math.Floor(sp.cx + sp.r))
+		yMin := int(math.Floor(sp.cy - sp.r))
+		yMax := int(math.Floor(sp.cy + sp.r))
+		zMin := int(math.Floor(sp.cz - sp.r))
+		zMax := int(math.Floor(sp.cz + sp.r))
+
+		if xMin >= s.minX && xMax < s.minX+s.dx &&
+			yMin >= s.minY && yMax < s.minY+s.dy &&
+			zMin >= s.minZ && zMax < s.minZ+s.dz {
+			for x := xMin; x <= xMax; x++ {
+				xd := (float64(x) + 0.5 - sp.cx) / sp.r
+				if xd*xd >= 1.0 {
+					continue
+				}
+				xOff := x - s.minX
+				for y := yMin; y <= yMax; y++ {
+					yd := (float64(y) + 0.5 - sp.cy) / sp.r
+					if xd*xd+yd*yd >= 1.0 {
+						continue
+					}
+					row := ((y-s.minY)*s.dz + (zMin - s.minZ)) * s.dx
+					for z := zMin; z <= zMax; z++ {
+						zd := (float64(z) + 0.5 - sp.cz) / sp.r
+						if xd*xd+yd*yd+zd*zd >= 1.0 {
+							continue
+						}
+						idx := row + (z-zMin)*s.dx + xOff
+						if s.marks[idx] == s.stamp {
+							continue
+						}
+						s.marks[idx] = s.stamp
+						rendered++
+						if s.actual[idx] {
+							inter++
+						}
+					}
+				}
+			}
+		} else {
+			for x := xMin; x <= xMax; x++ {
+				xd := (float64(x) + 0.5 - sp.cx) / sp.r
+				if xd*xd >= 1.0 {
+					continue
+				}
+				for y := yMin; y <= yMax; y++ {
+					yd := (float64(y) + 0.5 - sp.cy) / sp.r
+					if xd*xd+yd*yd >= 1.0 {
+						continue
+					}
+					for z := zMin; z <= zMax; z++ {
+						zd := (float64(z) + 0.5 - sp.cz) / sp.r
+						if xd*xd+yd*yd+zd*zd >= 1.0 {
+							continue
+						}
+						if !s.inBounds(x, y, z) {
+							rendered++
+							continue
+						}
+						idx := s.index(x, y, z)
+						if s.marks[idx] == s.stamp {
+							continue
+						}
+						s.marks[idx] = s.stamp
+						rendered++
+						if s.actual[idx] {
+							inter++
+						}
+					}
+				}
+			}
+		}
+	}
+	union := s.actualCount + rendered - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func oreVoxelJaccard(actual, rendered [][3]int) float64 {
+	if len(actual) == 0 && len(rendered) == 0 {
+		return 1
+	}
+	a := make(map[[3]int]bool, len(actual))
+	for _, v := range actual {
+		a[v] = true
+	}
+	seen := make(map[[3]int]bool, len(rendered))
+	inter := 0
+	for _, v := range rendered {
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		if a[v] {
+			inter++
+		}
+	}
+	union := len(a) + len(seen) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
 func clampInt(v, lo, hi int) int {
 	if v < lo {
 		return lo
@@ -799,7 +1378,7 @@ func RenderFittedBlob(p FittedOreParams, size int) [][3]int {
 		cy := lerp(t, y0, y1)
 		cz := lerp(t, z0, z1)
 		rr := p.Noise[i] * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t) + 1.0) * rr + 1.0) / 2.0
+		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{cx, cy, cz, r}
 	}
 
@@ -966,7 +1545,7 @@ func generateExactBlob(size int, dir float64, yOff0, yOff1 int, noise []float64)
 	for i := range size {
 		t := float64(i) / float64(size)
 		rr := noise[i] * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t) + 1.0) * rr + 1.0) / 2.0
+		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{
 			lerp(t, x0, x1),
 			lerp(t, y0, y1),
@@ -1040,10 +1619,10 @@ func generateExactBlob(size int, dir float64, yOff0, yOff1 int, noise []float64)
 // to preserve the exact voxel set. Tests 1..maxBits for each parameter
 // independently while keeping others exact.
 type QuantResult struct {
-	Size         int
-	DirBitsExact int     // min bits for dir to get 100% match (noise exact)
-	NoiseBitsExact int   // min bits per noise value to get 100% match (dir exact)
-	CombinedBits int     // min bits where both quantized together still match
+	Size             int
+	DirBitsExact     int     // min bits for dir to get 100% match (noise exact)
+	NoiseBitsExact   int     // min bits per noise value to get 100% match (dir exact)
+	CombinedBits     int     // min bits where both quantized together still match
 	TotalBitsAtExact float64 // total encoding cost at the exact-match thresholds
 }
 
