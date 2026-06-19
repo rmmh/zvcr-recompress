@@ -161,22 +161,6 @@ func syntheticOreHintVoxels(voxels [][3]int, atom uint16) []oreHintVoxel {
 	return out
 }
 
-func sameVoxelSet(a, b [][3]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	set := make(map[[3]int]bool, len(a))
-	for _, v := range a {
-		set[v] = true
-	}
-	for _, v := range b {
-		if !set[v] {
-			return false
-		}
-	}
-	return true
-}
-
 func syntheticJaccard(a, b [][3]int) float64 {
 	if len(a) == 0 && len(b) == 0 {
 		return 1

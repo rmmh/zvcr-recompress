@@ -613,7 +613,7 @@ func DecodeZVRegion(data []byte) (*ZVRegion, error) {
 	var oreHintParams []oreParamRecord
 	if supportOreHints {
 		var err error
-		oreHints, oreHintParams, err = decodeOreHints(r, sectionCount)
+		oreHints, oreHintParams, err = decodeOreHints(r, sectionCount, getBlockClass(protocolVersion))
 		if err != nil {
 			return nil, err
 		}

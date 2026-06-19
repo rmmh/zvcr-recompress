@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"sort"
+	"time"
 )
 
 const (
@@ -18,6 +20,32 @@ const (
 	oreParamMinSize    = 33
 	oreParamMinJaccard = 0.95
 )
+
+// oreParamEnabled opts in to the (slow) parametric ore-body recovery. It is off
+// by default and turned on only by the -oresize flag, so ordinary runs do zero
+// ore-body work. oreSizeMin/oreSizeMax then gate which body sizes are fit.
+var (
+	oreParamEnabled bool
+	oreSizeMin      = 0
+	oreSizeMax      = math.MaxInt
+)
+
+// Ore-fit timing instrumentation (-debug orefit). Accumulated across regions and
+// reported by printOreFitSummary so it is visible which body sizes dominate the
+// recovery cost.
+var (
+	oreFitDebug   bool
+	oreFitBySize  = map[int]*oreFitStat{}
+	oreFitRegions int
+)
+
+type oreFitStat struct {
+	considered int   // components passing the voxel/size/range gate
+	kept       int   // components that produced a kept record
+	voxels     int64 // total voxels over considered components
+	fitNanos   int64 // FitOreBlob + refine time
+	canonNanos int64 // canonicalization time
+}
 
 type oreHintVoxel struct {
 	x, y, z int
@@ -41,6 +69,10 @@ type oreParamRecord struct {
 
 func buildOreHints(zr *ZVRegion, blocks *[1024][][]uint16, sectionCount int) ([1024][][]uint16, []oreParamRecord) {
 	var seed [1024][][]uint16
+	// Parametric ore recovery is opt-in (-oresize); ordinary runs skip it entirely.
+	if !oreParamEnabled {
+		return seed, nil
+	}
 	bc := getBlockClass(zr.ProtocolVersion)
 	if bc.oreFeatureSize == nil {
 		return seed, nil
@@ -85,7 +117,7 @@ func encodeOreHints(buf *bytes.Buffer, records []oreParamRecord) {
 	writeBlock(buf, payload.Bytes())
 }
 
-func decodeOreHints(r *reader, sectionCount int) ([1024][][]uint16, []oreParamRecord, error) {
+func decodeOreHints(r *reader, sectionCount int, bc *blockClass) ([1024][][]uint16, []oreParamRecord, error) {
 	var hints [1024][][]uint16
 	payload := readBlock(r)
 	if len(payload) == 0 {
@@ -103,7 +135,11 @@ func decodeOreHints(r *reader, sectionCount int) ([1024][][]uint16, []oreParamRe
 	if err != nil {
 		return hints, nil, err
 	}
-	records := unmarshalOreParamRecords(raw)
+	var oreFeatureSize []int
+	if bc != nil {
+		oreFeatureSize = bc.oreFeatureSize
+	}
+	records := unmarshalOreParamRecords(raw, oreFeatureSize)
 	hints = renderOreParamRecords(records, sectionCount)
 	return hints, records, nil
 }
@@ -111,22 +147,48 @@ func decodeOreHints(r *reader, sectionCount int) ([1024][][]uint16, []oreParamRe
 func fitOreParamRecords(hints *[1024][][]uint16, bc *blockClass, sectionCount int) []oreParamRecord {
 	components := oreHintComponents(hints, bc, sectionCount)
 	records := make([]oreParamRecord, 0, len(components))
+	if oreFitDebug {
+		oreFitRegions++
+	}
 	for _, c := range components {
 		if len(c.voxels) < oreParamMinVoxels || c.size < oreParamMinSize {
 			continue
+		}
+		if c.size < oreSizeMin || c.size > oreSizeMax {
+			continue
+		}
+		var stat *oreFitStat
+		if oreFitDebug {
+			stat = oreFitBySize[c.size]
+			if stat == nil {
+				stat = &oreFitStat{}
+				oreFitBySize[c.size] = stat
+			}
+			stat.considered++
+			stat.voxels += int64(len(c.voxels))
 		}
 		voxels := make([][3]int, len(c.voxels))
 		for i, v := range c.voxels {
 			voxels[i] = [3]int{v.x, v.y, v.z}
 		}
+		fitStart := time.Now()
 		fit := FitOreBlob(voxels, c.size)
-		rec := refineOreParamRecord(c.voxels, quantizeOreFit(c.atom, c.size, fit))
+		refined := refineOreParamRecord(c.voxels, quantizeOreFit(c.atom, c.size, fit))
+		canonStart := time.Now()
+		rec := canonicalizeOreNoise(refined)
+		if oreFitDebug {
+			stat.fitNanos += canonStart.Sub(fitStart).Nanoseconds()
+			stat.canonNanos += time.Since(canonStart).Nanoseconds()
+		}
 		rendered := renderOreParamRecord(rec)
 		if len(rendered) == 0 {
 			continue
 		}
 		if oreParamJaccard(c.voxels, rendered) < oreParamMinJaccard {
 			continue
+		}
+		if oreFitDebug {
+			stat.kept++
 		}
 		records = append(records, rec)
 	}
@@ -342,33 +404,95 @@ func renderOreParamRecord(rec oreParamRecord) [][3]int {
 	return RenderFittedBlob(p, int(rec.Size))
 }
 
+// sameVoxelSet reports whether two voxel lists describe the same set.
+func sameVoxelSet(a, b [][3]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[[3]int]bool, len(a))
+	for _, v := range a {
+		set[v] = true
+	}
+	for _, v := range b {
+		if !set[v] {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalizeOreNoise returns a copy of rec with every noise nibble that does
+// not affect the rendered voxel set set to 0. The render stays bit-identical, so
+// the body is still encoded precisely; this only makes the noise stream more
+// compressible (endpoint/culled spheres are dominated by the +1 radius floor and
+// ignore their noise value). ~60% of nibbles are freed on real data.
+func canonicalizeOreNoise(rec oreParamRecord) oreParamRecord {
+	out := rec
+	out.Noise = append([]uint8(nil), rec.Noise...)
+	target := renderOreParamRecord(rec)
+	for i := range out.Noise {
+		if out.Noise[i] == 0 {
+			continue
+		}
+		saved := out.Noise[i]
+		out.Noise[i] = 0
+		if !sameVoxelSet(renderOreParamRecord(out), target) {
+			out.Noise[i] = saved
+		}
+	}
+	return out
+}
+
+// marshalOreParamRecords serializes records in a structure-of-arrays layout so
+// the single RANS byte pass sees tight per-field distributions:
+//
+//	uvarint count
+//	atoms[count]                       : uvarint each (few distinct, heavy repeats)
+//	dQX[count], dQY[count], dQZ[count] : zigzag varint deltas from the previous body
+//	dir[count]                         : 1 byte each (oreParamDirBits used)
+//	yoff[count]                        : 1 byte each, (YOff0+2) | (YOff1+2)<<2
+//	noise                              : per body ceil(size/2) nibble bytes
+//
+// Size is not stored — the decoder derives it from the atom via the block class,
+// exactly as the codec already knows each ore block's OreConfiguration.size.
 func marshalOreParamRecords(records []oreParamRecord) []byte {
 	var buf bytes.Buffer
 	var tmp [binary.MaxVarintLen64]byte
-	var fixed [2]byte
-	n := binary.PutUvarint(tmp[:], uint64(len(records)))
-	buf.Write(tmp[:n])
-	for _, rec := range records {
-		binary.LittleEndian.PutUint16(fixed[:], rec.Atom)
-		buf.Write(fixed[:])
-		buf.WriteByte(rec.Size)
-		binary.LittleEndian.PutUint16(fixed[:], uint16(rec.QX))
-		buf.Write(fixed[:])
-		binary.LittleEndian.PutUint16(fixed[:], uint16(rec.QY))
-		buf.Write(fixed[:])
-		binary.LittleEndian.PutUint16(fixed[:], uint16(rec.QZ))
-		buf.Write(fixed[:])
-		buf.WriteByte(rec.Dir)
-		buf.WriteByte(byte(rec.YOff0 + 8))
-		buf.WriteByte(byte(rec.YOff1 + 8))
-		for i := 0; i < int(rec.Size); i += 2 {
+	putU := func(v uint64) { buf.Write(tmp[:binary.PutUvarint(tmp[:], v)]) }
+	putZ := func(v int64) { buf.Write(tmp[:binary.PutVarint(tmp[:], v)]) }
+
+	putU(uint64(len(records)))
+	for _, r := range records {
+		putU(uint64(r.Atom))
+	}
+	var px, py, pz int16
+	for _, r := range records {
+		putZ(int64(r.QX - px))
+		px = r.QX
+	}
+	for _, r := range records {
+		putZ(int64(r.QY - py))
+		py = r.QY
+	}
+	for _, r := range records {
+		putZ(int64(r.QZ - pz))
+		pz = r.QZ
+	}
+	for _, r := range records {
+		buf.WriteByte(r.Dir)
+	}
+	for _, r := range records {
+		buf.WriteByte(byte(r.YOff0+2) | byte(r.YOff1+2)<<2)
+	}
+	for _, r := range records {
+		for i := 0; i < int(r.Size); i += 2 {
 			a := byte(0)
-			if i < len(rec.Noise) {
-				a = rec.Noise[i] & 15
+			if i < len(r.Noise) {
+				a = r.Noise[i] & 15
 			}
 			b := byte(0)
-			if i+1 < len(rec.Noise) {
-				b = rec.Noise[i+1] & 15
+			if i+1 < len(r.Noise) {
+				b = r.Noise[i+1] & 15
 			}
 			buf.WriteByte(a | b<<4)
 		}
@@ -376,34 +500,64 @@ func marshalOreParamRecords(records []oreParamRecord) []byte {
 	return buf.Bytes()
 }
 
-func unmarshalOreParamRecords(data []byte) []oreParamRecord {
+// unmarshalOreParamRecords inverts marshalOreParamRecords. oreFeatureSize maps an
+// ore atom to its OreConfiguration.size (bc.oreFeatureSize); it is required to
+// reconstruct the per-body noise length that the writer omitted.
+func unmarshalOreParamRecords(data []byte, oreFeatureSize []int) []oreParamRecord {
 	r := &reader{data: data}
 	nRec, ok := r.readUvarint()
 	if !ok {
 		return nil
 	}
-	records := make([]oreParamRecord, 0, nRec)
-	for i := 0; i < int(nRec); i++ {
-		rec := oreParamRecord{}
-		rec.Atom = r.readUint16()
-		rec.Size = r.readByte()
-		rec.QX = int16(r.readUint16())
-		rec.QY = int16(r.readUint16())
-		rec.QZ = int16(r.readUint16())
-		rec.Dir = r.readByte()
-		rec.YOff0 = int8(r.readByte()) - 8
-		rec.YOff1 = int8(r.readByte()) - 8
-		rec.Noise = make([]uint8, int(rec.Size))
-		for j := 0; j < int(rec.Size); j += 2 {
+	records := make([]oreParamRecord, nRec)
+	for i := range records {
+		atom, _ := r.readUvarint()
+		records[i].Atom = uint16(atom)
+		size := 0
+		if int(atom) < len(oreFeatureSize) {
+			size = oreFeatureSize[atom]
+		}
+		records[i].Size = uint8(size)
+	}
+	var px, py, pz int16
+	for i := range records {
+		px += int16(readZigzag(r))
+		records[i].QX = px
+	}
+	for i := range records {
+		py += int16(readZigzag(r))
+		records[i].QY = py
+	}
+	for i := range records {
+		pz += int16(readZigzag(r))
+		records[i].QZ = pz
+	}
+	for i := range records {
+		records[i].Dir = r.readByte()
+	}
+	for i := range records {
+		b := r.readByte()
+		records[i].YOff0 = int8(b&3) - 2
+		records[i].YOff1 = int8((b>>2)&3) - 2
+	}
+	for i := range records {
+		size := int(records[i].Size)
+		records[i].Noise = make([]uint8, size)
+		for j := 0; j < size; j += 2 {
 			packed := r.readByte()
-			rec.Noise[j] = packed & 15
-			if j+1 < int(rec.Size) {
-				rec.Noise[j+1] = packed >> 4
+			records[i].Noise[j] = packed & 15
+			if j+1 < size {
+				records[i].Noise[j+1] = packed >> 4
 			}
 		}
-		records = append(records, rec)
 	}
 	return records
+}
+
+// readZigzag reads a binary.PutVarint-encoded value via the reader's uvarint.
+func readZigzag(r *reader) int64 {
+	u, _ := r.readUvarint()
+	return int64(u>>1) ^ -int64(u&1)
 }
 
 func oreHintComponents(hints *[1024][][]uint16, bc *blockClass, sectionCount int) []oreHintRecord {
@@ -556,4 +710,48 @@ func oreHintCoordFromPos(pos uint64) (x, y, z int) {
 	z = t & 511
 	y = t >> 9
 	return x, y, z
+}
+
+// printOreFitSummary reports per-size ore-fit timing collected when -debug orefit
+// is set, so it is clear which body sizes dominate the (slow) recovery.
+func printOreFitSummary() {
+	fmt.Printf("\n--- Ore fit timing (-debug orefit, %d regions) ---\n", oreFitRegions)
+	if len(oreFitBySize) == 0 {
+		fmt.Printf("  (no ore bodies fit; -oresize range may exclude everything, or recovery is disabled)\n")
+		return
+	}
+	sizes := make([]int, 0, len(oreFitBySize))
+	for s := range oreFitBySize {
+		sizes = append(sizes, s)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(sizes)))
+	fmt.Printf("  %-6s %-11s %-6s %-10s %-10s %-10s %-10s\n",
+		"size", "considered", "kept", "fit_ms", "canon_ms", "ms/body", "voxels/b")
+	var totCons, totKept int
+	var totFit, totCanon, totVox int64
+	for _, s := range sizes {
+		st := oreFitBySize[s]
+		fitMs := float64(st.fitNanos) / 1e6
+		canonMs := float64(st.canonNanos) / 1e6
+		perBody := 0.0
+		voxPerBody := 0.0
+		if st.considered > 0 {
+			perBody = (fitMs + canonMs) / float64(st.considered)
+			voxPerBody = float64(st.voxels) / float64(st.considered)
+		}
+		fmt.Printf("  %-6d %-11d %-6d %-10.1f %-10.1f %-10.3f %-10.1f\n",
+			s, st.considered, st.kept, fitMs, canonMs, perBody, voxPerBody)
+		totCons += st.considered
+		totKept += st.kept
+		totFit += st.fitNanos
+		totCanon += st.canonNanos
+		totVox += st.voxels
+	}
+	totMs := float64(totFit+totCanon) / 1e6
+	perBody := 0.0
+	if totCons > 0 {
+		perBody = totMs / float64(totCons)
+	}
+	fmt.Printf("  %-6s %-11d %-6d %-10.1f %-10.1f %-10.3f\n",
+		"total", totCons, totKept, float64(totFit)/1e6, float64(totCanon)/1e6, perBody)
 }

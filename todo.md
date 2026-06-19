@@ -121,6 +121,49 @@ masks. Highest-value likely directions:
   per-sphere noise is too expensive and coarse per-sphere quantization currently
   creates too many surface misses.
 
+### Ore packing + opt-in gate (2026-06-19)
+
+Measurement-first pass on the parameter packing and on *why* recovery is slow.
+
+- **Inline cost of an ore body** (`TestOreBodyInlineBitCost`, `oremeasure_test.go`):
+  encode an all-rock region (constant sections → 0 ANS bytes), then drop one body
+  into the rock and re-encode; the delta is the body's real in-codec cost. ~940
+  bits for size-64 down to ~240 for size-4. Bits/voxel is *low* for big bodies
+  (1.4) and *high* for small ones (83) — small bodies pay a fixed surface cost.
+  This is the bar any side-channel must beat.
+
+- **Packing was structurally wasteful** (`TestOrePackingBreakdown`, `orepack_test.go`).
+  Per-field raw breakdown: noise 60%, coords 20%, atom 7%, size 3% (derivable!),
+  dir/yoff 10%. Rewrote `marshalOreParamRecords` to structure-of-arrays + zigzag
+  delta-coded coords + **size dropped** (decoder derives it from the atom via
+  `bc.oreFeatureSize`, threaded through `decodeOreHints`): 13.6% smaller post-RANS.
+
+- **Noise canonicalization** (`canonicalizeOreNoise`): ~60% of noise nibbles don't
+  change the rendered voxel set (endpoint/culled spheres dominated by the `+1`
+  radius floor), so zero them — lossless, just more compressible. Combined with the
+  SoA layout: **42.3% smaller** post-RANS (183 → 106 bits/body) with verified
+  bit-identical render. General principle: canonicalize any decoder-reconstructible
+  or render-insensitive field.
+
+- **Recovery is now opt-in (`-oresize`).** It was always-on and ruinously slow.
+  `buildOreHints` early-returns unless `-oresize` is passed; `oreSizeMin/Max` gate
+  which body sizes are fit (`60-`, `-80`, `30-80`, `64`). Default runs do zero
+  ore-body work.
+
+- **Why it's slow — `-debug orefit`** (per-size timing table). One region with
+  `-oresize 60-`: 9875 size-64 candidates considered, only **21 kept**; fit+refine
+  70s, canonicalization 47s (40% of total!). Three problems: (1) size-64 stone
+  blobs blanket every region (~9875/region ≥96 voxels), (2) almost none clear the
+  0.95-jaccard gate (size-64 fits top out ~0.83 per the table above) so ~470:1 of
+  the work is thrown away, (3) canonicalization re-renders once per noise nibble
+  (64 renders/body at size 64). Net ratio on `r.759.41.zvcr3`: default 0.4480 vs
+  `-oresize 60-` 0.4485 — fitting made it *slightly worse*; the feature still isn't
+  profitable.
+
+  Next, if revisited: bail before the expensive refine when a cheap jaccard proxy
+  says size-64 can't reach 0.95; batch/short-circuit the canonicalization render;
+  explore `-oresize 33-33` (dirt/gravel/clay only — better keep-rate than size-64).
+
 ## Ratio ideas (prioritized by measured, *zstd-resistant* headroom)
 
 - [x] **Model the palette table — DONE (order-0 rANS, 0.5128 -> 0.5087).** `palcode.go`

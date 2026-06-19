@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,40 @@ import (
 )
 
 var DebugFlagValue string
+
+// parseOreSizeRange parses an -oresize spec into an inclusive [min,max] size
+// range. Accepted forms: "64" (exactly 64), "60-" (>=60), "-80" (<=80),
+// "30-80" (30..80). An empty bound means unconstrained on that side.
+func parseOreSizeRange(s string) (int, int, error) {
+	s = strings.TrimSpace(s)
+	lo, hi := 0, math.MaxInt
+	if before, after, found := strings.Cut(s, "-"); found {
+		if before != "" {
+			v, err := strconv.Atoi(strings.TrimSpace(before))
+			if err != nil {
+				return 0, 0, err
+			}
+			lo = v
+		}
+		if after != "" {
+			v, err := strconv.Atoi(strings.TrimSpace(after))
+			if err != nil {
+				return 0, 0, err
+			}
+			hi = v
+		}
+	} else {
+		v, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, 0, err
+		}
+		lo, hi = v, v
+	}
+	if lo > hi {
+		return 0, 0, fmt.Errorf("min %d > max %d", lo, hi)
+	}
+	return lo, hi, nil
+}
 
 func isDebug(flag string) bool {
 	return strings.Contains(DebugFlagValue, flag)
@@ -38,8 +73,19 @@ func main() {
 	stripTreesFlag := flag.Bool("strip-trees", false, "DESTRUCTIVE measurement: replace trees (logs/wood/leaves) with air before encoding")
 	stripOresFlag := flag.Bool("strip-ores", false, "DESTRUCTIVE measurement: replace ore bodies with the block below them before encoding")
 	characterizeOresFlag := flag.Bool("characterize-ores", false, "print ore shape statistics and exit")
+	oreSizeFlag := flag.String("oresize", "", "constrain parametric ore recovery to bodies in this size range, e.g. 60-, -80, 30-80, 64 (default: all)")
 
 	flag.Parse()
+
+	if *oreSizeFlag != "" {
+		lo, hi, err := parseOreSizeRange(*oreSizeFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: invalid -oresize %q: %v\n", *oreSizeFlag, err)
+			os.Exit(1)
+		}
+		oreParamEnabled = true
+		oreSizeMin, oreSizeMax = lo, hi
+	}
 
 	if *characterizeOresFlag {
 		PrintOreCharacterization()
@@ -76,6 +122,7 @@ func main() {
 		}
 	}
 	DebugFlagValue = *debugFlag
+	oreFitDebug = debugMap["orefit"]
 
 	// Validate mutual exclusivity
 	if (*dumpFlag && *transcodeFlag) || (!*dumpFlag && !*transcodeFlag) {
@@ -498,6 +545,10 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 
 	if debug["orelayer"] {
 		printOreLayerSummary()
+	}
+
+	if debug["orefit"] {
+		printOreFitSummary()
 	}
 
 	if isDebug("pred3d") {
