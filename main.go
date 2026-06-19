@@ -455,6 +455,21 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 		fmt.Printf("\n--- Block Codec Speed (%.1fM voxels) ---\n", mvox)
 		fmt.Printf("  Encode: %8.3fs  %8.2f Mvox/s\n", encS, mvox/encS)
 		fmt.Printf("  Decode: %8.3fs  %8.2f Mvox/s\n", decS, mvox/decS)
+
+		// Per-region timing + sum-based (not geomean) aggregate ratio.
+		nReg := len(originalSizes)
+		var sumOrig, sumNew float64
+		for i := range originalSizes {
+			sumOrig += originalSizes[i]
+			sumNew += recompressedSizes[i]
+		}
+		fmt.Printf("\n--- Aggregate (%d regions) ---\n", nReg)
+		fmt.Printf("  Encode: %8.3fs  %7.2f reg/s  %7.2f ms/region\n",
+			encS, float64(nReg)/encS, encS*1000/float64(nReg))
+		fmt.Printf("  Decode: %8.3fs  %7.2f reg/s  %7.2f ms/region\n",
+			decS, float64(nReg)/decS, decS*1000/float64(nReg))
+		fmt.Printf("  Size:   in %.0f B  out %.0f B  precise ratio %.4f\n",
+			sumOrig, sumNew, sumNew/sumOrig)
 	}
 
 	if isDebug("pred3d") {
