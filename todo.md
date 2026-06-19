@@ -73,6 +73,54 @@ that rewrite features in the unpacked blocks, then measured the ratio drop:
   in `strip.go`). Real templatization must be reversible: detect the ore body,
   store enough to regenerate it exactly, and beat the ~current per-voxel cost.
 
+## Ore side-stream progress (v10 experiment, committed `fd7dbc1`)
+
+Built the reversible plumbing for ore side information:
+- `anvil.go`: optional virtual rank-0 expected-symbol path. If a side stream
+  predicts atom X at a voxel, code a small adaptive hit/miss bit before falling
+  through to the normal rank list. On hits the model still observes X, keeping
+  encoder/decoder state aligned.
+- `zvcr.go`: version 10 writes an ore-hint stream after the palette table and
+  renders expected atoms before decoding DataType-11 block sections.
+- `orehints.go`: current side stream stores quantized OreFeature-style param
+  records and rANS-codes the parameter byte payload. Decoder renders the same
+  fitted blob and uses the ordinary block stream as the authoritative residual.
+- `strip.go`: classification now includes large ore-feature replacement blocks
+  (`granite`/`diorite`/`andesite`/`tuff`, `dirt`/`gravel`/`clay`) as well as
+  `_ore` blocks, because the size-33/64 blobs are the likely prize.
+
+Test method for ore work:
+- Use a writable Go cache under sandbox: `env GOCACHE=/tmp/zvcr-gocache ...`.
+- First correctness: `env GOCACHE=/tmp/zvcr-gocache go test ./...`.
+- Fast sanity sample: `env GOCACHE=/tmp/zvcr-gocache go run . -transcode -pred3d -verify -percent 100 r.759.41.zvcr3`.
+- For real ratio claims, follow the anvil rule below: measure at `-percent 2`,
+  then confirm at `-percent 5`, always with `-verify`. Single-region results are
+  only direction-finding.
+
+Measured on `r.759.41.zvcr3`:
+| mode                                | ratio  | status |
+|-------------------------------------|-------:|--------|
+| v9/no ore side stream               | 0.4275 | baseline for this sample |
+| oracle exact/free expected ore hint | 0.8667× ANS payload | proves virtual rank-0 is useful if side info is cheap |
+| exact sparse/bbox+mask side stream  | 0.450–0.476 | rejected; side info too expensive |
+| loose parametric fits               | 0.5599 | rejected; false expected symbols dominate |
+| parametric fits, Jaccard ≥0.80      | 0.4352 | still worse |
+| parametric fits, Jaccard ≥0.95      | 0.4276 | essentially neutral; most records rejected |
+
+Conclusion: the format and coder plumbing are now real, but the matcher is not
+profitable yet. Bbox+bitmask was the wrong representation. The next ore work
+should improve adaptive body matching and parameter coding, not add more exact
+masks. Highest-value likely directions:
+- Fit only plausible size-33/64 components first and score expected net savings
+  before emitting a record.
+- Improve param search around the PCA fit: local origin/dir/noise refinement
+  against actual Jaccard or ANS-cost proxy after quantization.
+- Code parameters as structured rANS fields (type/atom, coordinate deltas, dir,
+  y offsets, noise profile) instead of a generic byte-rANS payload.
+- Consider storing lower-dimensional noise/profile bases for large blobs; exact
+  per-sphere noise is too expensive and coarse per-sphere quantization currently
+  creates too many surface misses.
+
 ## Ratio ideas (prioritized by measured, *zstd-resistant* headroom)
 
 - [x] **Model the palette table — DONE (order-0 rANS, 0.5128 -> 0.5087).** `palcode.go`
