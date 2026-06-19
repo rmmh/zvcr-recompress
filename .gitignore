@@ -1,0 +1,5 @@
+# Compiled binaries
+/cli
+/zvcr-recode
+/zvcr_tools
+/zvcr_tools.test
