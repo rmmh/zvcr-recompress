@@ -107,6 +107,16 @@ func (r *reader) readUint64() uint64 {
 	return v
 }
 
+func (r *reader) readUvarint() (uint64, bool) {
+	v, n := binary.Uvarint(r.data[r.off:])
+	if n <= 0 {
+		r.off = len(r.data)
+		return 0, false
+	}
+	r.off += n
+	return v, true
+}
+
 func (r *reader) skip(n int) {
 	if r.off+n > len(r.data) {
 		r.off = len(r.data)
@@ -499,6 +509,8 @@ type ZVRegion struct {
 	DimensionType   uint8
 	ProtocolVersion uint16 // only if version >= 3
 	PaletteTable    []PaletteEntry
+	OreHints        [1024][][]uint16 // version >= 10, [segment][section][y*256+z*16+x], 0 = no hint
+	OreHintParams   []oreParamRecord
 	Segments        [1024]Segment
 
 	// paletteIndex maps a palette's raw little-endian bytes to its index in
@@ -532,6 +544,7 @@ func DecodeZVRegion(data []byte) (*ZVRegion, error) {
 	supportDynamicVersioning := version >= 3
 	supportSingleValuePalette := version >= 5
 	supportTileEntities := version >= 6
+	supportOreHints := version >= 10
 
 	dimType := r.readByte()
 	if dimType > 2 {
@@ -596,12 +609,24 @@ func DecodeZVRegion(data []byte) (*ZVRegion, error) {
 		}
 	}
 
+	var oreHints [1024][][]uint16
+	var oreHintParams []oreParamRecord
+	if supportOreHints {
+		var err error
+		oreHints, oreHintParams, err = decodeOreHints(r, sectionCount)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	zr := &ZVRegion{
 		Version:         version,
 		LoadedVersion:   version,
 		DimensionType:   dimType,
 		ProtocolVersion: protocolVersion,
 		PaletteTable:    paletteTable,
+		OreHints:        oreHints,
+		OreHintParams:   oreHintParams,
 	}
 
 	decodeSnapshot := func() (Snapshot, error) {
@@ -753,6 +778,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 	supportDynamicVersioning := zr.Version >= 3
 	supportSingleValuePalette := zr.Version >= 5
 	supportTileEntities := zr.Version >= 6
+	supportOreHints := zr.Version >= 10
 
 	var sectionCount int
 	switch zr.DimensionType {
@@ -767,17 +793,32 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 	var allOriginalBlocks [1024][][]uint16
 	var allDeltaSections [1024][][]Snapshot
 
-	if zr.Version == 9 {
+	if zr.Version >= 9 {
 		var err error
 		allOriginalBlocks, err = UnpackZVRegionBlocks(zr)
 		if err != nil {
 			return nil, err
 		}
+		// Optional destructive feature-stripping for ratio characterization
+		// (no-op unless -strip-trees/-strip-ores). Applied to the unpacked
+		// blocks before re-encoding; the verify path strips the same way so the
+		// round-trip still matches.
+		stripFeatures(zr, &allOriginalBlocks)
 		originalPaletteTable := zr.PaletteTable
+		originalOreHints := zr.OreHints
+		originalOreHintParams := zr.OreHintParams
 		zr.PaletteTable = nil
 		zr.paletteIndex = nil // rebuilt fresh for the encode palette table
+		if supportOreHints {
+			zr.OreHints, zr.OreHintParams = buildOreHints(zr, &allOriginalBlocks, sectionCount)
+		} else {
+			zr.OreHints = [1024][][]uint16{}
+			zr.OreHintParams = nil
+		}
 		defer func() {
 			zr.PaletteTable = originalPaletteTable
+			zr.OreHints = originalOreHints
+			zr.OreHintParams = originalOreHintParams
 			zr.paletteIndex = nil
 		}()
 
@@ -833,7 +874,11 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 					}
 					snap = *emptyAirSnap
 				} else if anvilEnabled {
-					snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+					var expected []uint16
+					if supportOreHints && len(zr.OreHints[segmentIndex]) > sectionIdx {
+						expected = zr.OreHints[segmentIndex][sectionIdx]
+					}
+					snap = EncodeSection3DAnvilExpected(origSec, expected, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 				} else {
 					snap = EncodeSection3DPredRegion(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, dcCounts, &predSeen, &predCounts, &predValToLocal, matchN0, matchN1)
 				}
@@ -869,6 +914,9 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 				}
 			}
 		}
+	}
+	if supportOreHints {
+		encodeOreHints(&buf, zr.OreHintParams)
 	}
 
 	writeSnapshot := func(snap Snapshot) {
@@ -906,7 +954,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 
 		// Block sections
 		sectionsToEncode := seg.BlockSections
-		if zr.Version == 9 {
+		if zr.Version >= 9 {
 			sectionsToEncode = allDeltaSections[segmentIndex]
 		}
 
@@ -1189,11 +1237,11 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 	}
 
 	unpackVersion := zr.Version
-	if (unpackVersion == 7 || unpackVersion == 8 || unpackVersion == 9) && zr.LoadedVersion != 0 {
+	if (unpackVersion == 7 || unpackVersion == 8 || unpackVersion >= 9) && zr.LoadedVersion != 0 {
 		unpackVersion = zr.LoadedVersion
 	}
 
-	if unpackVersion == 9 || zr.LoadedVersion == 9 {
+	if unpackVersion >= 9 || zr.LoadedVersion >= 9 {
 		height := sectionCount * 16
 		reconstructedRegion := make([]uint16, 512*height*512)
 
@@ -1245,7 +1293,11 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 				var unpacked []uint16
 				var err error
 				if snap.DataType == 11 {
-					unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, height, anvilMdl)
+					var expected []uint16
+					if (unpackVersion >= 10 || zr.LoadedVersion >= 10) && len(zr.OreHints[segmentIdx]) > secIdx {
+						expected = zr.OreHints[segmentIdx][secIdx]
+					}
+					unpacked, err = DecodeSection3DAnvilExpected(snap, expected, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, height, anvilMdl)
 				} else {
 					unpacked, err = UnpackSnapshotRegion(snap, zr.PaletteTable, unpackVersion, 4096, cx, cz, secIdx, reconstructedRegion, height, &valToLocal, matchN0, matchN1)
 				}

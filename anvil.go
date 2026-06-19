@@ -26,6 +26,8 @@ const (
 	anvilCtxBits    = 22
 	anvilCtxCount   = 1 << anvilCtxBits
 	anvilCtxListCap = 96 // max symbols kept per context list (escape beyond)
+
+	anvilExpectedCtxCount = 256
 )
 
 // Per-bit-role count-limited estimator parameters (A4). limit caps the counter
@@ -137,6 +139,12 @@ type anvilModel struct {
 	gRankNz *nzCoder // global-list rank coder (first escape)
 	litNz   *nzCoder // literal local-palette index (region-first sighting)
 
+	// expectedCtx is an optional virtual rank-0 predictor. It is used by
+	// experiments where side information predicts a concrete block value at this
+	// voxel (ore templates). A hit returns that value directly; a miss falls
+	// through to the normal rank coder.
+	expectedCtx [anvilExpectedCtxCount]bitChance
+
 	// touched lists every context that has had a symbol inserted in the current
 	// region (recorded once, when its list goes from empty to non-empty). reset()
 	// walks it to clear only the contexts a region actually used, instead of
@@ -180,6 +188,9 @@ func newAnvilModel() *anvilModel {
 	for i := range m.rankNz {
 		m.rankNz[i] = newNzCoder()
 	}
+	for i := range m.expectedCtx {
+		m.expectedCtx[i] = newBitChance()
+	}
 	m.gPos = make([]int32, 65536)
 	for i := range m.gPos {
 		m.gPos[i] = -1
@@ -213,6 +224,9 @@ func (m *anvilModel) reset() {
 
 	for i := range m.rankNz {
 		m.rankNz[i].reset()
+	}
+	for i := range m.expectedCtx {
+		m.expectedCtx[i] = newBitChance()
 	}
 	m.gRankNz.reset()
 	m.litNz.reset()
@@ -262,6 +276,26 @@ func anvilAgr(w, d, n uint16) int {
 	return 0
 }
 
+func anvilExpectedCtx(w, d, n, d2, expected uint16) uint32 {
+	ctx := uint32(anvilAgr(w, d, n))
+	if w == expected {
+		ctx |= 1 << 2
+	}
+	if d == expected {
+		ctx |= 1 << 3
+	}
+	if n == expected {
+		ctx |= 1 << 4
+	}
+	if d2 == expected {
+		ctx |= 1 << 5
+	}
+	// Keep a tiny atom-dependent split so common ore families do not all train
+	// the same expected-hit probability.
+	ctx |= uint32(expected&3) << 6
+	return ctx
+}
+
 // bumpCtx increments the freq of the symbol at rank r in context ctx and bubbles
 // it toward the front using AnvilPacker's count-method hysteresis.
 func (m *anvilModel) bumpCtx(ctx uint32, r int) {
@@ -301,6 +335,32 @@ func (m *anvilModel) bumpGlobal(g int) {
 		m.gPos[m.gList[g]] = int32(g)
 		m.gPos[m.gList[g-1]] = int32(g - 1)
 		g--
+	}
+}
+
+func (m *anvilModel) observeExpectedSymbol(ctx uint32, sym uint16) {
+	syms := m.ctxSyms[ctx]
+	if len(syms) > 0 {
+		if m.ctxSym0[ctx] == sym {
+			m.bumpCtx(ctx, 0)
+			goto global
+		}
+		for r := 1; r < len(syms); r++ {
+			if syms[r] == sym {
+				m.bumpCtx(ctx, r)
+				goto global
+			}
+		}
+	}
+	m.insertCtx(ctx, sym)
+
+global:
+	if g := m.gPos[sym]; g >= 0 {
+		m.bumpGlobal(int(g))
+	} else {
+		m.gPos[sym] = int32(len(m.gList))
+		m.gList = append(m.gList, sym)
+		m.gFreq = append(m.gFreq, 1)
 	}
 }
 
@@ -370,6 +430,13 @@ func (d *anvilDec) decodeInt(nz *nzCoder) uint32 {
 // model persists across the region. Constant (K==1) sections are emitted as a
 // shared DataType-10 bare palette ref (handled here so they never touch model).
 func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
+	return EncodeSection3DAnvilExpected(blocks, nil, zr, cx, cz, secIdx, reconstructedRegion, height, predSeen, predCounts, predValToLocal, model)
+}
+
+// EncodeSection3DAnvilExpected is the same coder with an optional virtual
+// rank-0 expected-symbol stream. expected[i] == 0 means no side prediction for
+// that voxel; non-zero values are tried before the normal context list.
+func EncodeSection3DAnvilExpected(blocks []uint16, expected []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
 	var unique []uint16
 	for _, v := range blocks {
 		if !predSeen[v] {
@@ -437,38 +504,42 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 							reconstructedRegion[pidx-524288])
 					}
 					sym := blocks[sectionBase+x]
-					model.codeVoxelEnc(e,
+					model.codeVoxelEncExpected(e,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x),
 						sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+1]
-					model.codeVoxelEnc(e,
+					model.codeVoxelEncExpected(e,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x+1),
 						sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+2]
-					model.codeVoxelEnc(e,
+					model.codeVoxelEncExpected(e,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x+2),
 						sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+3]
-					model.codeVoxelEnc(e,
+					model.codeVoxelEncExpected(e,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x+3),
 						sym, predValToLocal[sym])
 				}
 				continue
@@ -492,7 +563,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 					d2 = reconstructedRegion[idx-524288]
 				}
 				sym := blocks[sectionBase+x]
-				model.codeVoxelEnc(e, w, d, n, d2, sym, predValToLocal[sym])
+				model.codeVoxelEncExpected(e, w, d, n, d2, expectedAt(expected, sectionBase+x), sym, predValToLocal[sym])
 			}
 		}
 	}
@@ -526,6 +597,13 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 		PackedData:   packedData,
 		PaletteIndex: palIdx,
 	}
+}
+
+func expectedAt(expected []uint16, idx int) uint16 {
+	if len(expected) == 0 {
+		return 0
+	}
+	return expected[idx]
 }
 
 // anvilPfDist is how many voxels ahead the encoder prefetches a future voxel's
@@ -623,6 +701,20 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 	m.insertCtx(ctx, sym)
 }
 
+func (m *anvilModel) codeVoxelEncExpected(e *anvilEnc, w, d, n, d2, expected, sym, localSym uint16) {
+	ctx := anvilCtx(w, d, n, d2)
+	if expected != 0 {
+		ectx := anvilExpectedCtx(w, d, n, d2, expected)
+		if sym == expected {
+			e.bit(&m.expectedCtx[ectx], 0, zeroLimit, zeroDelta)
+			m.observeExpectedSymbol(ctx, sym)
+			return
+		}
+		e.bit(&m.expectedCtx[ectx], 1, zeroLimit, zeroDelta)
+	}
+	m.codeVoxelEnc(e, w, d, n, d2, sym, localSym)
+}
+
 // insertCtx appends sym (freq 1) to a context list. If the list is full, replace
 // its coldest entry so escaped symbols still get a chance to become local.
 func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
@@ -666,6 +758,10 @@ func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 // DecodeSection3DAnvil decodes a DataType-11 anvil section. palette is the
 // section palette; the model persists across the region (mirrors the encoder).
 func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, height int, model *anvilModel) ([]uint16, error) {
+	return DecodeSection3DAnvilExpected(snap, nil, palette, cx, cz, secIdx, reconstructedRegion, height, model)
+}
+
+func DecodeSection3DAnvilExpected(snap Snapshot, expected []uint16, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, height int, model *anvilModel) ([]uint16, error) {
 	if len(snap.PackedData) == 0 {
 		return nil, errors.New("empty PackedData for anvil section")
 	}
@@ -693,11 +789,12 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 			if baseX > 0 && ry > 1 && rz > 0 {
 				for x := 0; x < 16; x += 4 {
 					idx := rowBase + x
-					sym, derr := model.codeVoxelDec(d,
+					sym, derr := model.codeVoxelDecExpected(d,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x),
 						palette)
 					if derr != nil {
 						return nil, derr
@@ -706,11 +803,12 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 					reconstructedRegion[idx] = sym
 
 					idx++
-					sym, derr = model.codeVoxelDec(d,
+					sym, derr = model.codeVoxelDecExpected(d,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x+1),
 						palette)
 					if derr != nil {
 						return nil, derr
@@ -719,11 +817,12 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 					reconstructedRegion[idx] = sym
 
 					idx++
-					sym, derr = model.codeVoxelDec(d,
+					sym, derr = model.codeVoxelDecExpected(d,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x+2),
 						palette)
 					if derr != nil {
 						return nil, derr
@@ -732,11 +831,12 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 					reconstructedRegion[idx] = sym
 
 					idx++
-					sym, derr = model.codeVoxelDec(d,
+					sym, derr = model.codeVoxelDecExpected(d,
 						reconstructedRegion[idx-1],
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
+						expectedAt(expected, sectionBase+x+3),
 						palette)
 					if derr != nil {
 						return nil, derr
@@ -764,7 +864,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 				if ry > 1 {
 					d2 = reconstructedRegion[idx-524288]
 				}
-				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, palette)
+				sym, derr := model.codeVoxelDecExpected(d, w, dn, nn, d2, expectedAt(expected, sectionBase+x), palette)
 				if derr != nil {
 					return nil, derr
 				}
@@ -836,4 +936,16 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []ui
 	}
 	m.insertCtx(ctx, sym)
 	return sym, nil
+}
+
+func (m *anvilModel) codeVoxelDecExpected(d *anvilDec, w, dd, n, d2, expected uint16, palette []uint16) (uint16, error) {
+	ctx := anvilCtx(w, dd, n, d2)
+	if expected != 0 {
+		ectx := anvilExpectedCtx(w, dd, n, d2, expected)
+		if d.bit(&m.expectedCtx[ectx], zeroLimit, zeroDelta) == 0 {
+			m.observeExpectedSymbol(ctx, expected)
+			return expected, nil
+		}
+	}
+	return m.codeVoxelDec(d, w, dd, n, d2, palette)
 }

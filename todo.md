@@ -41,6 +41,38 @@ Key facts:
   are NOT sorted (425/84,753) and their order is index-significant for the block
   data. zstd-1 gets 0.437; our own dict + entropy coder should beat that.
 
+## Feature-templatization ceiling (measured `-percent 5`, zstd-1, `-verify` clean)
+
+Hypothesis: blind context modeling is near its floor on blockSnap (94% of bits),
+so the next headroom is *recognizing* common worldgen features and coding them as
+a template (seed + shape) instead of voxel-by-voxel. To bound the prize before
+building anything, added destructive `-strip-trees` / `-strip-ores` flags
+(`strip.go`, wired into `EncodeZVRegion` + the `-verify` path; no-op when off)
+that rewrite features in the unpacked blocks, then measured the ratio drop:
+
+| mode        | ratio  | vs baseline | voxels touched |
+|-------------|-------:|------------:|---------------:|
+| baseline    | 0.4551 |      —      | —              |
+| strip trees | 0.4469 |   −1.8%     | 2.53M → air    |
+| strip ores  | 0.3868 | **−15.0%**  | 9.84M → below  |
+| strip both  | 0.3785 |  −16.8%     | —              |
+
+- **Ores are the prize, trees are noise.** Removing ore bodies alone is a 15%
+  relative win; trees ~1.8%. Ores are scattered high-entropy specks embedded in
+  otherwise-predictable stone/deepslate — exactly the worst case for the rank
+  coder's causal-neighbor context. Templatizing ore bodies (code a seed/shape +
+  size rather than each voxel) is the most promising direction by far.
+- Strip semantics: trees = `_log`/`_wood`/`_leaves`/`_stem`/`_hyphae` + nether
+  wart blocks → air (leaves **are** included). Ores = `_ore` suffix +
+  `ancient_debris` → the block directly below in the column (columns walked
+  bottom-up so a vertical ore run collapses to the non-ore block beneath it).
+- These numbers are a loose upper bound on the *whole-corpus* ratio: biomes,
+  tile-entities, palette, and framing aren't touched, so the block-codec-only
+  headroom is somewhat larger than 15% in block-data terms.
+- The flags are a measurement tool only (lossy; default off, uncommitted scratch
+  in `strip.go`). Real templatization must be reversible: detect the ore body,
+  store enough to regenerate it exactly, and beat the ~current per-voxel cost.
+
 ## Ratio ideas (prioritized by measured, *zstd-resistant* headroom)
 
 - [x] **Model the palette table — DONE (order-0 rANS, 0.5128 -> 0.5087).** `palcode.go`

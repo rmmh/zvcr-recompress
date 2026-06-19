@@ -35,8 +35,18 @@ func main() {
 	cpuprofile := flag.String("cpuprofile", "", "write cpu profile to file")
 	legacyPredFlag := flag.Bool("legacy-pred", false, "use the legacy predict+match+residual codec instead of the default rank codec")
 	benchFlag := flag.Bool("bench", false, "benchmark encode/decode block speeds separately")
+	stripTreesFlag := flag.Bool("strip-trees", false, "DESTRUCTIVE measurement: replace trees (logs/wood/leaves) with air before encoding")
+	stripOresFlag := flag.Bool("strip-ores", false, "DESTRUCTIVE measurement: replace ore bodies with the block below them before encoding")
+	characterizeOresFlag := flag.Bool("characterize-ores", false, "print ore shape statistics and exit")
 
 	flag.Parse()
+
+	if *characterizeOresFlag {
+		PrintOreCharacterization()
+		return
+	}
+	stripTrees = *stripTreesFlag
+	stripOres = *stripOresFlag
 	// The AnvilPacker-style rank codec (anvil.go) is the default version-9 block
 	// codec; -legacy-pred selects the old predict+match+residual path.
 	anvilEnabled = *pred3DFlag && !*legacyPredFlag
@@ -329,7 +339,18 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 		}
 
 		if pred3d {
-			zvRegion.Version = 9
+			zvRegion.Version = 10
+		}
+
+		if debug["orelayer"] {
+			var sc int
+			switch zvRegion.DimensionType {
+			case 0:
+				sc = 24
+			default:
+				sc = 16
+			}
+			measureOreLayer(zvRegion, sc)
 		}
 
 		encStart := time.Now()
@@ -347,7 +368,7 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 				continue
 			}
 			if pred3d {
-				zvRegionRec.Version = 9
+				zvRegionRec.Version = 10
 			}
 			decStart := time.Now()
 			recBlocks, derr := UnpackZVRegionBlocks(zvRegionRec)
@@ -379,6 +400,9 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 					fmt.Fprintf(os.Stderr, "Error unpacking original blocks: %v\n", err)
 					os.Exit(1)
 				}
+				// Strip the original blocks the same way the encoder did, so
+				// -verify compares like-for-like on the transformed data.
+				stripFeatures(zvRegion, &origBlocks)
 				recBlocks, err := UnpackZVRegionBlocks(zvRegionRec)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error unpacking reconstructed blocks: %v\n", err)
@@ -472,6 +496,10 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 			sumOrig, sumNew, sumNew/sumOrig)
 	}
 
+	if debug["orelayer"] {
+		printOreLayerSummary()
+	}
+
 	if isDebug("pred3d") {
 		fmt.Printf("\n--- 3D Prediction Statistics ---\n")
 		fmt.Printf("  - Residual Power Exponent: %.2f\n", ResidualPowerExponent)
@@ -498,6 +526,24 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 		fmt.Printf("  - Matches: %d / %d (%.2f%%)\n", pred3dVoxelMatch, totalVoxels, matchPct)
 		fmt.Printf("  - Mismatches (residuals): %d (%.2f%%)\n", pred3dVoxelMismatch, 100.0-matchPct)
 
+		fmt.Printf("\n")
+	}
+
+	if stripTrees || stripOres {
+		// The blocks are stripped once on encode and once on verify; report the
+		// encode-side counts only (halve when verify doubled them).
+		treeN, oreN := stripTreeBlocks, stripOreBlocks
+		if verify {
+			treeN, oreN = treeN/2, oreN/2
+		}
+		fmt.Printf("\n--- Feature Stripping (DESTRUCTIVE) ---\n")
+		fmt.Printf("  - strip-trees: %v   strip-ores: %v\n", stripTrees, stripOres)
+		if stripTrees {
+			fmt.Printf("  - Tree blocks -> air:        %d\n", treeN)
+		}
+		if stripOres {
+			fmt.Printf("  - Ore blocks -> block below: %d\n", oreN)
+		}
 		fmt.Printf("\n")
 	}
 }
