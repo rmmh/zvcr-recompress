@@ -101,6 +101,18 @@ type anvilModel struct {
 	ctxFreq [anvilCtxCount][]uint32
 	ctxHits [anvilCtxCount]uint32
 
+	// Inlined rank-0 entry (sym + freq) so the dominant rank-0 hot path never
+	// chases the heap-allocated ctxSyms/ctxFreq backing arrays. ctxSym0[ctx]
+	// mirrors ctxSyms[ctx][0]; ctxFreq0[ctx] is the *authoritative* freq for
+	// rank 0 (the backing ctxFreq[ctx][0] is left stale and must not be read —
+	// bumpCtx/insertCtx read index-0 freq through ctxFreq0). These are separate
+	// arrays (not packed) on purpose: at a fixed ctx they are independent loads
+	// the OoO engine issues in parallel, so they cost one miss latency together,
+	// while removing the *dependent* backing chase that was serial after the
+	// slice-header load. Only meaningful when len(ctxSyms[ctx]) > 0.
+	ctxSym0  [anvilCtxCount]uint16
+	ctxFreq0 [anvilCtxCount]uint32
+
 	// Region-global self-organizing list (escape target) over raw block values.
 	gList []uint16
 	gFreq []uint32
@@ -252,15 +264,27 @@ func anvilAgr(w, d, n uint16) int {
 // bumpCtx increments the freq of the symbol at rank r in context ctx and bubbles
 // it toward the front using AnvilPacker's count-method hysteresis.
 func (m *anvilModel) bumpCtx(ctx uint32, r int) {
+	m.ctxHits[ctx]++
+	if r == 0 {
+		// Rank-0 hit: pure inline, no backing-array touch (the win).
+		m.ctxFreq0[ctx]++
+		return
+	}
 	f := m.ctxFreq[ctx]
 	s := m.ctxSyms[ctx]
 	f[r]++
-	m.ctxHits[ctx]++
 	currFreq := f[r] + (1 + m.ctxHits[ctx]/32)
-	for r > 0 && f[r-1] <= currFreq {
+	// Bubble forward among positions >= 1, where freq lives in the backing array.
+	for r > 1 && f[r-1] <= currFreq {
 		f[r], f[r-1] = f[r-1], f[r]
 		s[r], s[r-1] = s[r-1], s[r]
 		r--
+	}
+	// Final swap across the 0/1 boundary, where position 0 lives in ctxSym0/
+	// ctxFreq0. The bubbled symbol (freq f[1], sym s[1]) overtakes rank 0.
+	if r == 1 && m.ctxFreq0[ctx] <= currFreq {
+		f[1], m.ctxFreq0[ctx] = m.ctxFreq0[ctx], f[1]
+		s[1], m.ctxSym0[ctx] = m.ctxSym0[ctx], s[1]
 	}
 }
 
@@ -499,7 +523,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 	// Per-context low-rank bits, then rankNz for the remaining ranks. The rankNz
 	// sentinel is the final remaining rank and means escape.
 	if nSyms > 0 {
-		if syms[0] == sym {
+		if m.ctxSym0[ctx] == sym {
 			e.bit(&m.zeroCtx[ctx], 0, zeroLimit, zeroDelta)
 			m.bumpCtx(ctx, 0)
 			return
@@ -577,6 +601,8 @@ func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 		// only ever touched when its list is non-empty (the nSyms>0 block in
 		// codeVoxelEnc/Dec), so insertCtx-on-empty captures the full touched set.
 		m.touched = append(m.touched, ctx)
+		m.ctxSym0[ctx] = sym
+		m.ctxFreq0[ctx] = 1
 	}
 	if len(syms) < anvilCtxListCap {
 		m.ctxSyms[ctx] = append(syms, sym)
@@ -584,14 +610,24 @@ func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 		return
 	}
 
+	// Find the coldest entry to evict. Index 0's freq is authoritative in
+	// ctxFreq0 (backing freq[0] is stale), so seed the scan from there.
 	cold := 0
+	coldFreq := m.ctxFreq0[ctx]
 	for i := 1; i < len(freq); i++ {
-		if freq[i] < freq[cold] {
+		if freq[i] < coldFreq {
 			cold = i
+			coldFreq = freq[i]
 		}
 	}
-	syms[cold] = sym
-	freq[cold] = 1
+	if cold == 0 {
+		m.ctxSym0[ctx] = sym
+		m.ctxFreq0[ctx] = 1
+		syms[0] = sym // keep backing sym0 in sync (read by rank>0 bubble swaps)
+	} else {
+		syms[cold] = sym
+		freq[cold] = 1
+	}
 }
 
 // DecodeSection3DAnvil decodes a DataType-11 anvil section. palette is the
@@ -714,7 +750,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []ui
 
 	if nSyms > 0 {
 		if d.bit(&m.zeroCtx[ctx], zeroLimit, zeroDelta) == 0 {
-			sym := syms[0]
+			sym := m.ctxSym0[ctx]
 			m.bumpCtx(ctx, 0)
 			return sym, nil
 		}

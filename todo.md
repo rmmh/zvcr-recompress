@@ -364,6 +364,36 @@ richer context. Roughly in expected-value order:
 
 ## Speed ideas
 
+- [x] **(anvil) Inline the rank-0 entry (sym0+freq0) to break the dependent backing
+      chase — DONE (encode 91.6 -> 94.6 Mvox/s +3.3%, decode 112.6 -> 114.6 +1.8%,
+      interleaved A/B; ratio unchanged 0.4551, -verify lossless).** The per-voxel
+      serial recurrence's true critical path (confirmed by `-disasm`: `ctxSyms[ctx]`
+      slice-header load 1.87s then the *dependent* `syms[0]` load 2.03s in
+      codeVoxelEnc) was two serial cache misses. Added `ctxSym0[anvilCtxCount]uint16`
+      + `ctxFreq0[anvilCtxCount]uint32` holding the rank-0 entry inline; the dominant
+      rank-0 hot path now reads `ctxSym0[ctx]`/`ctxFreq0[ctx]` (independent loads,
+      issued in parallel with the other ctx-indexed loads = one miss latency) and the
+      rank-0 `bumpCtx` touches *no* backing array (`ctxFreq0[ctx]++` only). `ctxFreq0`
+      is authoritative for index 0 (backing `ctxFreq[ctx][0]` is left stale, never
+      read); `bumpCtx`'s bubble does a special 0/1-boundary swap through
+      `ctxSym0`/`ctxFreq0`, and `insertCtx` seeds its cold-evict scan from `ctxFreq0`.
+      Key lesson (cf. the failed packing experiment below): the win is removing a
+      *dependent* (serial) load, not consolidating *independent* (already-parallel)
+      ones. Next: the same chase still exists for rank 1-3 (`syms[1..3]`) and in
+      bumpCtx's freq backing for rank>=1, but those are the minority path; the encoder
+      prefetch lever below now targets the remaining `ctxSyms[ctx]`-header miss.
+
+- [x] **(anvil) Packing zeroCtx/oneCtx/twoCtx/threeCtx + ctxHits into one ctxEntry
+      struct — TRIED, REGRESSED, reverted (enc -1.7%, dec -6.6%).** Those five arrays
+      are all indexed by the same `ctx`, so they were already *independent* loads the
+      OoO engine issues in parallel (one miss latency together) — consolidating them
+      can't shorten the critical path, and it hurt: (1) the 36-byte struct straddles
+      64B cache lines (stride doesn't divide 64), turning clean 8-byte loads into
+      two-line accesses; (2) the dominant rank-0 path only needs `zero`+`hits` but now
+      drags the cold `one/two/three` (24B) into cache every voxel, cutting effective
+      cache density — which is why *decode* (almost all rank-0/1 hits) took the bigger
+      hit. Don't pack independent same-index loads; only collapse *dependent* chains.
+
 - [x] **(anvil) Reuse the model across regions instead of reallocating — DONE
       (commit "anvil: reuse model across regions", encode 82 -> ~89 Mvox/s,
       decode 110 -> ~113 Mvox/s; ratio unchanged).** `newAnvilModel` allocated and
@@ -413,8 +443,22 @@ richer context. Roughly in expected-value order:
   stalls it is the cache-miss-class load into the 4M-entry context store at the
   Lemire-hashed `anvilCtx` slot — one effectively-random access per voxel. That
   sparsity is exactly what buys the ratio (AN6 chose 22 bits *because* finer
-  contexts compress better), so it can't be shrunk without regressing ratio. Two
-  consequences measured the hard way (both reverted):
+  contexts compress better), so it can't be shrunk without regressing ratio.
+  - **Tiny cache-resident context stores barely help speed — measured, dead end.**
+    Swept `anvilCtxBits` 22 -> 8 to force the per-context arrays into L2/L1 (working
+    set ~340MB -> ~21KB), expecting the "memory-latency bound" framing to predict a
+    big speedup once cache-resident. It does NOT: core-loop `-bench` peaks at bits=12
+    (L2, ~344KB) at only **+6% encode / +7% decode** (86.0/115.2 -> 91.2/122.9
+    Mvox/s), and *reverses* below that (bits=10/8 are slower than 12) because the
+    wrecked ratio balloons the per-context symbol lists toward the 96-entry cap, so
+    the serial rank-scan/bubble/rANS work grows faster than the cache win. Meanwhile
+    ratio collapses: 0.4551(22) -> 0.4670(16) -> 0.5461(12) -> 0.7935(8). A ~6% speed
+    gain costs 20-75% ratio — nowhere near an acceptable trade. The deeper lesson: the
+    random context *load* is NOT the exposed bottleneck. If it were, a 16000x smaller
+    store would have given a large speedup, not ~6%. The real limiter is the serial
+    coding core (bitChance updates, list bubbling, sequential rANS); the memory access
+    is mostly overlapped with it. Don't re-run the context-size sweep for speed.
+  Two more consequences measured the hard way (both reverted):
   - **Reciprocal-multiply for the `bitChance.update` divide is noise/negative.**
     `n=count+delta` is bounded (≤19), so `diff/n` was replaced by a verified
     `(diff*recip[n])>>32` table. `update` was 7% flat in the profile, but the
