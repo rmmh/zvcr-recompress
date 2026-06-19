@@ -421,15 +421,30 @@ richer context. Roughly in expected-value order:
       buffers off it). Cheap, low-risk, directly targets `mallocgcSmallNoscan` ->
       `memclrNoHeapPointers`. Measure: it may also be partly hidden by concurrent GC.
 
-- [ ] **Encoder-side software prefetch of the next context (encode-only, speculative).**
-      On *encode* every neighbor is already in `reconstructedRegion` before coding,
-      so the encoder can compute `anvilCtx` for voxel x+1 (or x+k) and prefetch
-      `zeroCtx[ctx]`/the list one iteration ahead, hiding the cache miss that
-      dominates the core. Does **not** work on decode (the W neighbor for x+1 is the
-      value being decoded at x — a true serial dependency). Go has no prefetch
-      intrinsic; needs a tiny asm stub (`PREFETCHT0`) like the existing SIMD stubs.
-      Ratio-neutral; only worth it if the encode core is prefetch-limited (verify the
-      miss is actually exposed and not already overlapped before writing asm).
+- [x] **Encoder-side software prefetch of the next context — DONE (encode ~94.0 ->
+      ~96.4 Mvox/s, +2.5%, at -percent 5; ratio 0.4551 unchanged, -verify lossless;
+      decode unaffected).** Added a `PREFETCHT0` asm stub (`prefetchT0`, `simd_amd64.s`)
+      and `anvilModel.prefetchCtx`, which hashes a future voxel's already-reconstructed
+      neighbors and prefetches *only* the `ctxSyms[ctx]` slice header (the dominant
+      miss). The encode hot row issues **one** prefetch per 4-voxel group for the voxel
+      `anvilPfDist=8` ahead **in the same row**. So the miss IS partly exposed — but
+      the win is narrow and easy to lose:
+      - **Distance matters and short is bad.** Within-row sweep at -percent 5:
+        2:regress, 4:~base, 6:~base, **8:+3%** (wins all rounds). The per-voxel coding
+        core is much shorter than the miss, so the prefetch must lead by ~8 voxels.
+      - **Prefetch ONE array, not four.** Prefetching `zeroCtx`/`ctxSym0`/`ctxFreq0`
+        too (4 `PREFETCHT0`/voxel) **regressed ~12%** — those are already independent
+        loads the OoO engine issues in parallel (cf. the inlined-rank-0 / packing notes),
+        so extra prefetches only add issue-port pressure. Only the `ctxSyms` header,
+        which was the serial chase, benefits.
+      - **Within-row beats linear cross-row.** Switching `pidx` to a linear `idx+k`
+        (crossing rows) regressed at every distance and got worse with distance (at
+        -percent 1: base 87.5 -> L8 84.6 -> L16 83.3 -> L24 78.5 -> L32 77.7). The
+        cross-row prefetch has to load *colder* next-row neighbours to compute the
+        future ctx, and that load cost exceeds the latency it hides. Keep it within
+        the 16-voxel row (`px = x + anvilPfDist; px < 16`).
+      Encode core is mildly prefetch-limited, not bound — consistent with the
+      "mostly overlapped" dead-end note; this recovers the small exposed slice only.
 
 - [ ] **Reduce per-residual O(K) cost.** The candidate map/unmap added an O(K) scan per
       residual (~7% of voxels). Profile and see if it's worth optimizing (e.g. small

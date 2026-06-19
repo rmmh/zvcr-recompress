@@ -2,6 +2,10 @@
 
 package main
 
+import "unsafe"
+
+func prefetchT0(p unsafe.Pointer) { _ = p }
+
 func allZeroU16SIMD(s []uint16) bool {
 	for _, v := range s {
 		if v != 0 {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math/bits"
 	"sort"
+	"unsafe"
 )
 
 // anvilEnabled switches the region block codec to the experimental
@@ -421,6 +422,20 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 			if baseX > 0 && ry > 1 && rz > 0 {
 				for x := 0; x < 16; x += 4 {
 					idx := rowBase + x
+					// Prefetch the ctxSyms slice header for a voxel anvilPfDist
+					// ahead in the same row so its random context-store miss is
+					// hidden by the time we reach it. All within-row neighbours are
+					// already reconstructed; the prefetch address is only a hint.
+					// (Crossing rows linearly instead measured worse — the colder
+					// next-row neighbour loads it needs cost more than they save.)
+					if px := x + anvilPfDist; px < 16 {
+						pidx := rowBase + px
+						model.prefetchCtx(
+							reconstructedRegion[pidx-1],
+							reconstructedRegion[pidx-262144],
+							reconstructedRegion[pidx-512],
+							reconstructedRegion[pidx-524288])
+					}
 					sym := blocks[sectionBase+x]
 					model.codeVoxelEnc(e,
 						reconstructedRegion[idx-1],
@@ -511,6 +526,24 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 		PackedData:   packedData,
 		PaletteIndex: palIdx,
 	}
+}
+
+// anvilPfDist is how many voxels ahead the encoder prefetches a future voxel's
+// context arrays. The per-voxel coding work is far shorter than a context-store
+// cache miss, so the prefetch must be issued several voxels early to be hidden.
+const anvilPfDist = 8
+
+// prefetchCtx computes the context slot for a future voxel's neighbors and
+// issues PREFETCHT0 hints for the rank-0 hot-path arrays indexed by it (the
+// ctxSyms slice header is the dominant miss; ctxSym0/ctxFreq0/zeroCtx are the
+// other loads on the dominant rank-0 path). Encode-only: on encode every
+// neighbor is already in reconstructedRegion, so a future voxel's context is
+// known ahead of coding it. This does not work on decode (the W neighbor is the
+// value being decoded). The prefetched address is only a hint, so a context
+// derived from an out-of-section neighbor read is harmless.
+func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16) {
+	ctx := anvilCtx(w, d, n, d2)
+	prefetchT0(unsafe.Pointer(&m.ctxSyms[ctx]))
 }
 
 // codeVoxelEnc codes one voxel's symbol and evolves the model. localSym is the

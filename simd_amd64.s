@@ -55,6 +55,15 @@ false:
 	MOVB $0, ret+24(FP)
 	RET
 
+// func prefetchT0(p unsafe.Pointer)
+// Issues a PREFETCHT0 (prefetch into all cache levels) for the address p. Used
+// by the anvil encoder to fetch a future voxel's context arrays one iteration
+// ahead, hiding the random-access miss into the context store.
+TEXT ·prefetchT0(SB), NOSPLIT, $0-8
+	MOVQ p+0(FP), AX
+	PREFETCHT0 (AX)
+	RET
+
 // func causalNeighborsAirSIMD(reconstructedRegion []uint16, baseX, baseY, baseZ int) bool
 TEXT ·causalNeighborsAirSIMD(SB), NOSPLIT, $0-56
 	MOVQ reconstructedRegion_base+0(FP), R8
