@@ -1,7 +1,7 @@
 #include "textflag.h"
 
 // func allZeroU16SIMD(s []uint16) bool
-TEXT ·allZeroU16SIMD(SB), NOSPLIT, $0-32
+TEXT ·allZeroU16SIMD(SB), NOSPLIT, $0-25
 	MOVQ s_base+0(FP), SI
 	MOVQ s_len+8(FP), CX
 	SHLQ $1, CX
@@ -65,7 +65,7 @@ TEXT ·prefetchT0(SB), NOSPLIT, $0-8
 	RET
 
 // func causalNeighborsAirSIMD(reconstructedRegion []uint16, baseX, baseY, baseZ int) bool
-TEXT ·causalNeighborsAirSIMD(SB), NOSPLIT, $0-56
+TEXT ·causalNeighborsAirSIMD(SB), NOSPLIT, $0-49
 	MOVQ reconstructedRegion_base+0(FP), R8
 	MOVQ baseX+24(FP), R9
 	MOVQ baseY+32(FP), R10
