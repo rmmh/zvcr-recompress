@@ -288,11 +288,7 @@ func ReadZVCR(filePath string, wanted []int) ([]ChunkDatum, error) {
 			dataType := r.readByte()
 			if dataType == 0 {
 				singleValue := r.readUint16()
-				res := make([]uint16, snapshotLength)
-				for k := range res {
-					res[k] = singleValue
-				}
-				return res, nil
+				return fillU16(snapshotLength, singleValue), nil
 			}
 		}
 
@@ -318,12 +314,7 @@ func ReadZVCR(filePath string, wanted []int) ([]ChunkDatum, error) {
 		}
 
 		if len(palette) == 1 {
-			singleValue := palette[0]
-			res := make([]uint16, snapshotLength)
-			for k := range res {
-				res[k] = singleValue
-			}
-			return res, nil
+			return fillU16(snapshotLength, palette[0]), nil
 		}
 
 		bits := getBitsPerIndex(len(palette))
@@ -959,11 +950,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 
 func UnpackSnapshot(snap Snapshot, paletteTable []PaletteEntry, version uint8, length int) ([]uint16, error) {
 	if version >= 5 && snap.DataType == 0 {
-		res := make([]uint16, length)
-		for k := range res {
-			res[k] = snap.SingleValue
-		}
-		return res, nil
+		return fillU16(length, snap.SingleValue), nil
 	}
 
 	if snap.PaletteIndex == 0xffffffff {
@@ -980,12 +967,7 @@ func UnpackSnapshot(snap Snapshot, paletteTable []PaletteEntry, version uint8, l
 	}
 
 	if len(palette) == 1 {
-		singleValue := palette[0]
-		res := make([]uint16, length)
-		for k := range res {
-			res[k] = singleValue
-		}
-		return res, nil
+		return fillU16(length, palette[0]), nil
 	}
 
 	bits := getBitsPerIndex(len(palette))
@@ -1006,6 +988,15 @@ func uint64SliceEqual(a, b []uint64) bool {
 
 func allZeroU16(s []uint16) bool {
 	return allZeroU16SIMD(s)
+}
+
+// fillU16 returns a length-n slice with every element set to v.
+func fillU16(n int, v uint16) []uint16 {
+	res := make([]uint16, n)
+	for i := range res {
+		res[i] = v
+	}
+	return res
 }
 
 // paletteKey returns a string of a palette's little-endian bytes, usable as a
@@ -1116,23 +1107,12 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 				if snap.DataType == 11 {
 					unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, anvilMdl)
 				} else if snap.DataType == 10 {
-					palEntry := zr.PaletteTable[snap.PaletteIndex]
-					palette := palEntry.Atoms
-					if len(palette) == 0 && palEntry.Length > 256 {
-						raw := palEntry.RawBytes
-						palette = make([]uint16, len(raw)/2)
-						for i := range palette {
-							palette[i] = binary.LittleEndian.Uint16(raw[i*2 : (i+1)*2])
-						}
-					}
+					palette := paletteAtoms(zr.PaletteTable[snap.PaletteIndex])
 					val := uint16(0)
 					if len(palette) > 0 {
 						val = palette[0]
 					}
-					unpacked = make([]uint16, 4096)
-					for i := range unpacked {
-						unpacked[i] = val
-					}
+					unpacked = fillU16(4096, val)
 					for y := range 16 {
 						ry := secIdx*16 + y
 						for z := range 16 {

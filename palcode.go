@@ -40,7 +40,7 @@ func encodePaletteTable(buf *bytes.Buffer, table []PaletteEntry) {
 	atomCount := map[uint16]int{}
 	lenSet := map[uint16]struct{}{}
 	for i, e := range table {
-		atoms := entryAtomsOf(e)
+		atoms := paletteAtoms(e)
 		entryAtoms[i] = atoms
 		lenSet[uint16(len(atoms))] = struct{}{}
 		for _, a := range atoms {
@@ -201,17 +201,6 @@ func decodePaletteTable(r *reader) ([]PaletteEntry, error) {
 		table[i] = entry
 	}
 	return table, nil
-}
-
-func entryAtomsOf(e PaletteEntry) []uint16 {
-	if e.Length > 256 && len(e.Atoms) == 0 && len(e.RawBytes) > 0 {
-		atoms := make([]uint16, len(e.RawBytes)/2)
-		for i := range atoms {
-			atoms[i] = binary.LittleEndian.Uint16(e.RawBytes[i*2:])
-		}
-		return atoms
-	}
-	return e.Atoms
 }
 
 func writePaletteRaw(buf *bytes.Buffer, table []PaletteEntry) {
