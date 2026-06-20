@@ -1,4 +1,4 @@
-module github.com/rmmh/zvcr_tools
+module github.com/rmmh/zvcr-recompress
 
 go 1.25.5
 
