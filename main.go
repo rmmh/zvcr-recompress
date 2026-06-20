@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,40 +18,6 @@ import (
 )
 
 var DebugFlagValue string
-
-// parseOreSizeRange parses an -oresize spec into an inclusive [min,max] size
-// range. Accepted forms: "64" (exactly 64), "60-" (>=60), "-80" (<=80),
-// "30-80" (30..80). An empty bound means unconstrained on that side.
-func parseOreSizeRange(s string) (int, int, error) {
-	s = strings.TrimSpace(s)
-	lo, hi := 0, math.MaxInt
-	if before, after, found := strings.Cut(s, "-"); found {
-		if before != "" {
-			v, err := strconv.Atoi(strings.TrimSpace(before))
-			if err != nil {
-				return 0, 0, err
-			}
-			lo = v
-		}
-		if after != "" {
-			v, err := strconv.Atoi(strings.TrimSpace(after))
-			if err != nil {
-				return 0, 0, err
-			}
-			hi = v
-		}
-	} else {
-		v, err := strconv.Atoi(s)
-		if err != nil {
-			return 0, 0, err
-		}
-		lo, hi = v, v
-	}
-	if lo > hi {
-		return 0, 0, fmt.Errorf("min %d > max %d", lo, hi)
-	}
-	return lo, hi, nil
-}
 
 func isDebug(flag string) bool {
 	return strings.Contains(DebugFlagValue, flag)
@@ -69,41 +34,7 @@ func main() {
 	zstdLevelFlag := flag.Int("zstd-level", 19, "zstd compression level (1-22)")
 	cpuprofile := flag.String("cpuprofile", "", "write cpu profile to file")
 	benchFlag := flag.Bool("bench", false, "benchmark encode/decode block speeds separately")
-	stripTreesFlag := flag.Bool("strip-trees", false, "DESTRUCTIVE measurement: replace trees (logs/wood/leaves) with air before encoding")
-	stripOresFlag := flag.Bool("strip-ores", false, "DESTRUCTIVE measurement: replace ore bodies with the block below them before encoding")
-	characterizeOresFlag := flag.Bool("characterize-ores", false, "print ore shape statistics and exit")
-	oreSizeFlag := flag.String("oresize", "", "constrain parametric ore recovery to bodies in this size range, e.g. 60-, -80, 30-80, 64 (default: all)")
-	oreCatFlag := flag.Bool("orecat", false, "EXPERIMENT (regresses ratio; see orecat.go): extract small ore bodies (sizes 3-10) via the baked shape catalog side-channel")
-	oreInbandFlag := flag.Bool("oreinband", false, "EXPERIMENT (see oreinband.go): in-band catalog ore extraction — code the shape decision in the anvil stream at the body's first voxel, storing no position")
-
 	flag.Parse()
-
-	if *oreSizeFlag != "" {
-		lo, hi, err := parseOreSizeRange(*oreSizeFlag)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: invalid -oresize %q: %v\n", *oreSizeFlag, err)
-			os.Exit(1)
-		}
-		oreParamEnabled = true
-		oreSizeMin, oreSizeMax = lo, hi
-	}
-	oreCatEnabled = *oreCatFlag
-	oreInbandEnabled = *oreInbandFlag
-	if (oreCatEnabled || oreInbandEnabled) && oreParamEnabled {
-		fmt.Fprintln(os.Stderr, "Error: -orecat/-oreinband and -oresize are mutually exclusive")
-		os.Exit(1)
-	}
-	if oreCatEnabled && oreInbandEnabled {
-		fmt.Fprintln(os.Stderr, "Error: -orecat and -oreinband are mutually exclusive")
-		os.Exit(1)
-	}
-
-	if *characterizeOresFlag {
-		PrintOreCharacterization()
-		return
-	}
-	stripTrees = *stripTreesFlag
-	stripOres = *stripOresFlag
 
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
@@ -130,8 +61,6 @@ func main() {
 		}
 	}
 	DebugFlagValue = *debugFlag
-	oreFitDebug = debugMap["orefit"]
-	oreInbandDebug = debugMap["oreinband"]
 
 	// Validate mutual exclusivity
 	if (*dumpFlag && *transcodeFlag) || (!*dumpFlag && !*transcodeFlag) {
@@ -394,17 +323,6 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 			zvRegion.Version = 10
 		}
 
-		if debug["orelayer"] {
-			var sc int
-			switch zvRegion.DimensionType {
-			case 0:
-				sc = 24
-			default:
-				sc = 16
-			}
-			measureOreLayer(zvRegion, sc)
-		}
-
 		encStart := time.Now()
 		newDecompressed, err := EncodeZVRegion(zvRegion)
 		encDur := time.Since(encStart)
@@ -452,9 +370,6 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 					fmt.Fprintf(os.Stderr, "Error unpacking original blocks: %v\n", err)
 					os.Exit(1)
 				}
-				// Strip the original blocks the same way the encoder did, so
-				// -verify compares like-for-like on the transformed data.
-				stripFeatures(zvRegion, &origBlocks)
 				recBlocks, err := UnpackZVRegionBlocks(zvRegionRec)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error unpacking reconstructed blocks: %v\n", err)
@@ -548,35 +463,6 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 			sumOrig, sumNew, sumNew/sumOrig)
 	}
 
-	if debug["orelayer"] {
-		printOreLayerSummary()
-	}
-
-	if debug["orefit"] {
-		printOreFitSummary()
-	}
-
-	if debug["oreinband"] {
-		printOreInbandSummary()
-	}
-
-	if stripTrees || stripOres {
-		// The blocks are stripped once on encode and once on verify; report the
-		// encode-side counts only (halve when verify doubled them).
-		treeN, oreN := stripTreeBlocks, stripOreBlocks
-		if verify {
-			treeN, oreN = treeN/2, oreN/2
-		}
-		fmt.Printf("\n--- Feature Stripping (DESTRUCTIVE) ---\n")
-		fmt.Printf("  - strip-trees: %v   strip-ores: %v\n", stripTrees, stripOres)
-		if stripTrees {
-			fmt.Printf("  - Tree blocks -> air:        %d\n", treeN)
-		}
-		if stripOres {
-			fmt.Printf("  - Ore blocks -> block below: %d\n", oreN)
-		}
-		fmt.Printf("\n")
-	}
 }
 
 func geomean(values []float64) float64 {
