@@ -1,19 +1,44 @@
 # TODO
 
-Ratio is at **0.4427** (geometric mean, `-percent 5`; 0.4440 at `-percent 2`),
+Ratio is at **0.4500** (geometric mean, `-percent 5`; 0.4516 at `-percent 2`),
 produced by the **AnvilPacker-style rank codec (`anvil.go`), the default**
 (-legacy-pred selects the old path). It replaced the match-coder pipeline that
 the M1/M3/M4/M6 wins below tuned to 0.4903. See `CLAUDE.md` for how to
 measure/verify.
 
-**2026-06-20 session (0.4551 -> 0.4427 at -percent 5):** tile32 section-band
-visitation order; the **AN7 logistic-mixing + SSE/APM stack** on the rank-0..3
-"match" bits (fine ctx + coarse agr×len + global + world-Y strata + neighbour
-match-cluster models, mixer gated by agr×len-regime, three chained APMs); and
-**adaptive order-1 palette atom coding** (`palcode.go` mode 2). Details in the
-AN7 entry under "Next steps for anvil" and the palette-table idea below. The
-mix/SSE design is now saturating (~0.02-0.1%/idea); the palette order-1 was the
-last big separable win (~0.56%).
+**AN7 logistic-mix/SSE stack REMOVED for speed (2026-06-20, commit
+`c088c69`).** The PAQ-style logistic mixing + 3-chain SSE/APM stack described in
+the AN7 entry below reached 0.4427 (-percent 5) but cost ~3x throughput
+(encode 31 / decode 35 Mvox/s vs ~94/131 now) — per-voxel it ran N model
+predictions + a mixer + N updates + three chained APMs on the hottest loop. A
+bisect (see below) showed no single accidental regression: f670672 (rank-0
+mixing) alone halved speed, then each added mixer input / APM chain shaved a few
+more Mvox/s. Reverted the block codec to the pre-AN7 simple per-context
+rank-0..3 `bitChance` path (state at `aada3c7`) and re-applied only the two
+cheap, speed-neutral wins on top: the **64-block Y-band** folded into the
+context hash (AN9) and into the rankNz escape contexts, plus **adaptive order-1
+palette coding** (`palcode.go` mode 2, separate file, never part of the mixer).
+Net trade: gave up ~1.7% ratio (0.4439 -> 0.4516 at -percent 2) to get ~3x
+encode and ~3.7x decode speed back. The full AN7 design is preserved below and
+in git history (f670672..e30f9a4) if the speed budget ever justifies bringing
+(parts of) it back — the APM chains were the worst speed/ratio trade (~6 Mvox/s
+for ~0.07%) and the rank-0 mixer the most expensive single piece.
+
+**Speed bisect (-bench -percent 2, encode Mvox/s), what each AN7 commit cost:**
+aada3c7 (pre-AN7) 98.5 -> f670672 (rank-0 mix) 52.5 -> 8567d9a (+Y strata) 48.3
+-> 65a3744 (+rank-1) 44.4 -> d9e2f37 (+rank-2/3) 41.8 -> 068997a (+cluster) 37.9
+-> 1084d4e (+SSE/APM) 33.5 -> e30f9a4 (+2nd/3rd APM) 31.4. Decode tracked it
+141 -> ~35.
+
+**2026-06-20 session (0.4551 -> 0.4427 at -percent 5, NOW REVERTED to 0.4500
+for speed — see above):** tile32 section-band visitation order; the **AN7
+logistic-mixing + SSE/APM stack** on the rank-0..3 "match" bits (fine ctx +
+coarse agr×len + global + world-Y strata + neighbour match-cluster models, mixer
+gated by agr×len-regime, three chained APMs); and **adaptive order-1 palette
+atom coding** (`palcode.go` mode 2). Details in the AN7 entry under "Next steps
+for anvil" and the palette-table idea below. The mix/SSE design saturated
+(~0.02-0.1%/idea) and was the entire ~3x speed cost; the palette order-1 was the
+last big separable win (~0.56%) and is kept.
 
 The match-coder history (legacy `3dpred.go`, `-legacy-pred`) is kept below for
 reference: M1 (persist counts across sections) 0.5047->0.5023, M4 (per-block
@@ -499,8 +524,11 @@ richer context. Roughly in expected-value order:
       but the ratio gain now survives the -percent 5 confirmation. After the rank-1
       split, a quick bracket still favored 22 in practice: 21:0.4587, **22:0.4586**,
       23:0.4586 (only 42 bytes better than 22 at -percent 2, not worth doubling memory).
-- [~] **(AN7) Logistic mixing of the rank-0 match bit — DONE, ONGOING (0.4552 ->
-      0.4519 at -percent 2).** Implemented PAQ/lpaq-style integer logistic mixing
+- [~] **(AN7) Logistic mixing of the rank-0 match bit — REVERTED FOR SPEED (was
+      0.4552 -> 0.4478 at -percent 2; removed in `c088c69`, see the session note at
+      the top of this file). The entire mix/SSE stack below cost ~3x throughput and
+      is no longer in the codec — kept here as a design record / git reference.**
+      Implemented PAQ/lpaq-style integer logistic mixing
       (`anvil.go`: `squash`/`stretchTab`, `zeroMixer`, `predictZero`/`updateZero`,
       `bitP`). The dominant rank-0 bit is now coded with a mix of several component
       probabilities in the stretch domain, combined by a per-list-length-regime
