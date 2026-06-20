@@ -17,12 +17,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-var DebugFlagValue string
-
-func isDebug(flag string) bool {
-	return strings.Contains(DebugFlagValue, flag)
-}
-
 func main() {
 	seedFlag := flag.Int64("seed", 0, "set rng seed")
 	percentFlag := flag.Float64("percent", 100.0, "percent of input to decode and process")
@@ -60,8 +54,6 @@ func main() {
 			debugMap[strings.TrimSpace(f)] = true
 		}
 	}
-	DebugFlagValue = *debugFlag
-
 	// Validate mutual exclusivity
 	if (*dumpFlag && *transcodeFlag) || (!*dumpFlag && !*transcodeFlag) {
 		fmt.Fprintln(os.Stderr, "Error: exactly one of -dump or -transcode must be specified")
@@ -127,9 +119,9 @@ func main() {
 	}
 
 	if *dumpFlag {
-		runDump(selectedFiles, *pred3DFlag, debugMap)
+		runDump(selectedFiles)
 	} else if *transcodeFlag {
-		runTranscode(selectedFiles, *pred3DFlag, *verifyFlag, *benchFlag, debugMap, zstdLevel)
+		runTranscode(selectedFiles, *pred3DFlag, *verifyFlag, *benchFlag, zstdLevel)
 	}
 }
 
@@ -154,7 +146,7 @@ func getWantedFiles(files []string, percent float64, seed int64) []string {
 	return result
 }
 
-func runDump(files []string, pred3d bool, debug map[string]bool) {
+func runDump(files []string) {
 	for _, file := range files {
 		fmt.Printf("==================================================\n")
 		fmt.Printf("File: %s\n", file)
@@ -281,7 +273,7 @@ func runDump(files []string, pred3d bool, debug map[string]bool) {
 	}
 }
 
-func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug map[string]bool, zstdLevel zstd.EncoderLevel) {
+func runTranscode(files []string, pred3d bool, verify bool, bench bool, zstdLevel zstd.EncoderLevel) {
 	var originalSizes []float64
 	var recompressedSizes []float64
 	var ratios []float64

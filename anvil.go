@@ -362,7 +362,7 @@ func (d *anvilDec) decodeInt(nz *nzCoder) uint32 {
 // EncodeSection3DAnvil encodes a section with the AnvilPacker-style rank codec.
 // model persists across the region. Constant (K==1) sections are emitted as a
 // shared DataType-10 bare palette ref (handled here so they never touch model).
-func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
+func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
 	var unique []uint16
 	for _, v := range blocks {
 		if !predSeen[v] {
@@ -652,7 +652,7 @@ func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 
 // DecodeSection3DAnvil decodes a DataType-11 anvil section. palette is the
 // section palette; the model persists across the region (mirrors the encoder).
-func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, height int, model *anvilModel) ([]uint16, error) {
+func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, model *anvilModel) ([]uint16, error) {
 	if len(snap.PackedData) == 0 {
 		return nil, errors.New("empty PackedData for anvil section")
 	}
@@ -846,10 +846,9 @@ func isAirSection(blocks []uint16) bool {
 	return allZeroU16SIMD(blocks)
 }
 
-func causalNeighborsAir(reconstructedRegion []uint16, height, cx, cz, secIdx int) bool {
+func causalNeighborsAir(reconstructedRegion []uint16, cx, cz, secIdx int) bool {
 	baseX := cx * 16
 	baseY := secIdx * 16
 	baseZ := cz * 16
-	_ = height
 	return causalNeighborsAirSIMD(reconstructedRegion, baseX, baseY, baseZ)
 }

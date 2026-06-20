@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 
@@ -812,14 +811,14 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 			for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
 				origSec := originalChunk[sectionIdx]
 				var snap Snapshot
-				if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, height, cx, cz, sectionIdx) {
+				if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, cx, cz, sectionIdx) {
 					if emptyAirSnap == nil {
-						s := EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+						s := EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 						emptyAirSnap = &s
 					}
 					snap = *emptyAirSnap
 				} else {
-					snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+					snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 				}
 				deltaSections[sectionIdx] = []Snapshot{snap}
 			}
@@ -1009,36 +1008,6 @@ func allZeroU16(s []uint16) bool {
 	return allZeroU16SIMD(s)
 }
 
-func pack(unpacked []uint16, bits int, palette []uint16, direct bool) []uint64 {
-	valuesPerLong := 64 / bits
-	numCells := (len(unpacked) + valuesPerLong - 1) / valuesPerLong
-	packedData := make([]uint64, numCells)
-
-	var valToPaletteIndex map[uint16]int
-	if !direct {
-		valToPaletteIndex = make(map[uint16]int)
-		for idx, val := range palette {
-			valToPaletteIndex[val] = idx
-		}
-	}
-
-	for i := range unpacked {
-		cellIdx := i / valuesPerLong
-		valIdx := i % valuesPerLong
-		bitIndex := valIdx * bits
-
-		var index uint64
-		if direct {
-			index = uint64(unpacked[i])
-		} else {
-			index = uint64(valToPaletteIndex[unpacked[i]])
-		}
-
-		packedData[cellIdx] |= index << bitIndex
-	}
-	return packedData
-}
-
 // paletteKey returns a string of a palette's little-endian bytes, usable as a
 // map key.
 func paletteKey(pal []uint16) string {
@@ -1090,58 +1059,6 @@ func findOrCreatePalette(zr *ZVRegion, pal []uint16) uint32 {
 	return idx
 }
 
-func PackSnapshot(blocks []uint16, zr *ZVRegion) Snapshot {
-	allSame := true
-	firstVal := blocks[0]
-	for _, v := range blocks {
-		if v != firstVal {
-			allSame = false
-			break
-		}
-	}
-
-	if allSame {
-		return Snapshot{
-			DataType:    0,
-			SingleValue: firstVal,
-		}
-	}
-
-	// Collect unique values
-	var unique []uint16
-	seen := make(map[uint16]bool)
-	for _, v := range blocks {
-		if !seen[v] {
-			seen[v] = true
-			unique = append(unique, v)
-		}
-	}
-
-	sort.Slice(unique, func(i, j int) bool {
-		return unique[i] < unique[j]
-	})
-
-	if len(unique) <= 256 {
-		palIdx := findOrCreatePalette(zr, unique)
-		bits := getBitsPerIndex(len(unique))
-		packed := pack(blocks, bits, unique, false)
-		return Snapshot{
-			DataType:     1,
-			PackedLength: uint64(len(packed)),
-			PackedData:   packed,
-			PaletteIndex: palIdx,
-		}
-	}
-
-	packed := pack(blocks, 16, nil, true)
-	return Snapshot{
-		DataType:     1,
-		PackedLength: uint64(len(packed)),
-		PackedData:   packed,
-		PaletteIndex: 0xffffffff,
-	}
-}
-
 func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 	var sectionCount int
 	switch zr.DimensionType {
@@ -1189,7 +1106,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 
 				if snap.DataType == 10 && haveEmptyAir && snap.PaletteIndex == emptyAirPalIdx &&
 					uint64SliceEqual(snap.PackedData, emptyAirPacked) &&
-					causalNeighborsAir(reconstructedRegion, height, cx, cz, secIdx) {
+					causalNeighborsAir(reconstructedRegion, cx, cz, secIdx) {
 					allBlocks[segmentIdx][secIdx] = make([]uint16, 4096)
 					continue
 				}
@@ -1197,7 +1114,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 				var unpacked []uint16
 				var err error
 				if snap.DataType == 11 {
-					unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, height, anvilMdl)
+					unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, anvilMdl)
 				} else if snap.DataType == 10 {
 					palEntry := zr.PaletteTable[snap.PaletteIndex]
 					palette := palEntry.Atoms
@@ -1235,7 +1152,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 				allBlocks[segmentIdx][secIdx] = unpacked
 
 				if snap.DataType == 10 && !haveEmptyAir && allZeroU16(unpacked) &&
-					causalNeighborsAir(reconstructedRegion, height, cx, cz, secIdx) {
+					causalNeighborsAir(reconstructedRegion, cx, cz, secIdx) {
 					emptyAirPacked = snap.PackedData
 					emptyAirPalIdx = snap.PaletteIndex
 					haveEmptyAir = true
