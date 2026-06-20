@@ -486,9 +486,31 @@ richer context. Roughly in expected-value order:
       but the ratio gain now survives the -percent 5 confirmation. After the rank-1
       split, a quick bracket still favored 22 in practice: 21:0.4587, **22:0.4586**,
       23:0.4586 (only 42 bytes better than 22 at -percent 2, not worth doubling memory).
-- [ ] **(AN7) Mix two context models (PAQ-style, cf. M8).** Once single-context
-      tuning saturates, keep a coarse and a fine context predictor for the match
-      bit and logistic-mix them — the principled ceiling, and now affordable.
+- [~] **(AN7) Logistic mixing of the rank-0 match bit — DONE, ONGOING (0.4552 ->
+      0.4519 at -percent 2).** Implemented PAQ/lpaq-style integer logistic mixing
+      (`anvil.go`: `squash`/`stretchTab`, `zeroMixer`, `predictZero`/`updateZero`,
+      `bitP`). The dominant rank-0 bit is now coded with a mix of several component
+      probabilities in the stretch domain, combined by a per-list-length-regime
+      learned weight vector (`zeroMix[16]`, `mixLR=6`). Each component stays
+      warm/dense; the mixer captures interactions a crossed context can't afford.
+      Components that landed (each its own `bitChance` array, all reset per region):
+      - **fine ctx** `zeroCtx[ctx]` (the original 22-bit per-context estimator),
+      - **coarse** `zeroCtxB` indexed by `agr(3) x lenBucket` (warm),
+      - **global** `zeroGlobal` order-0 rate,
+      - **world-Y strata** `zeroCtxY[ry]` (0.4523 -> 0.4519; independent of neighbor
+        values — bedrock always matches, deep caves rarely — mirrors legacy M4).
+      Initial 3-model mix (fine+coarse+global) was 0.4552 -> 0.4523.
+      **Dead ends tried as a 4th model (both ~wash, reverted):**
+      - *match-run history* (last 6 rank-0 outcomes as a context): 0.4523 -> 0.4524.
+        Redundant with the fine ctx's W neighbour, which already captures horizontal
+        match runs in coding order.
+      - *secondary spatial context* (hash of NW/W2/N2 diagonal+2-away neighbours,
+        18-bit): 0.4523 -> 0.4522, noise-level. Spatially adjacent to W/D/N so it
+        carries the same info on locally-smooth terrain; also cost the 4-wide unroll
+        and a 256K-entry array. Not worth it.
+      Still open: apply the same mixing to the rank-1/2/3 bits (`oneCtx`/`twoCtx`/
+      `threeCtx`); add a genuinely independent model (palette composition, biome,
+      light); richer mixer-selection context (currently list-length only).
 - [ ] **(AN8) Retire `3dpred.go` once anvil is comfortably ahead.** Legacy is kept
       only for comparison (`-legacy-pred`); when the gap is decisive, drop it (and
       the residual-profile / mode machinery) to shrink the codebase.
