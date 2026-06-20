@@ -123,6 +123,14 @@ type anvilModel struct {
 	twoCtx   []bitChance
 	threeCtx []bitChance
 
+	// Logistic-mix components for the rank-0 bit (AN7). zeroCtxB is a coarse
+	// (agreement x list-length) estimator, zeroGlobal a single order-0 rate, and
+	// zeroMix the per-length-regime learned weight vectors. All small and reset
+	// fully each region.
+	zeroCtxB   []bitChance
+	zeroGlobal bitChance
+	zeroMix    [zeroMixSets]zeroMixer
+
 	// rankNz: non-zero rank coder, conditioned on neighbor agreement (3) x a
 	// coarse bucket of the context-list length (anvilLenBuckets). The rank
 	// distribution's shape depends strongly on how many symbols the context holds.
@@ -170,6 +178,14 @@ func newAnvilModel() *anvilModel {
 	for i := range m.threeCtx {
 		m.threeCtx[i] = newBitChance()
 	}
+	m.zeroCtxB = make([]bitChance, 3*anvilLenBuckets)
+	for i := range m.zeroCtxB {
+		m.zeroCtxB[i] = newBitChance()
+	}
+	m.zeroGlobal = newBitChance()
+	for i := range m.zeroMix {
+		m.zeroMix[i] = newZeroMixer()
+	}
 	for i := range m.rankNz {
 		m.rankNz[i] = newNzCoder()
 	}
@@ -209,6 +225,14 @@ func (m *anvilModel) reset() {
 	}
 	m.gRankNz.reset()
 	m.litNz.reset()
+
+	for i := range m.zeroCtxB {
+		m.zeroCtxB[i] = newBitChance()
+	}
+	m.zeroGlobal = newBitChance()
+	for i := range m.zeroMix {
+		m.zeroMix[i] = newZeroMixer()
+	}
 }
 
 // sharedAnvilModel is reused across all regions. The 352 MB context store is
@@ -297,6 +321,109 @@ func (m *anvilModel) bumpGlobal(g int) {
 	}
 }
 
+// --- logistic mixing (AN7/M8) for the dominant rank-0 "match" bit ---
+//
+// The rank-0 bit (is a voxel its context's top-ranked symbol?) is the single
+// biggest decision. Instead of one count-limited estimator per fine context we
+// mix several component probabilities in the logistic (stretch) domain with a
+// learned per-mixer-context weight vector (PAQ/lpaq style). Each component stays
+// warm/dense; the mixer captures interactions a crossed context can't afford.
+// Encoder and decoder compute the identical mix and update identically.
+
+var sqT = [33]int32{1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747,
+	1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4022, 4050,
+	4068, 4079, 4085, 4089, 4092, 4093, 4094}
+
+// squash maps a stretched value d (logit, ~[-2047,2047]) back to a probability
+// in [0,4095] (the ANS_M=4096 scale). Inverse of stretch.
+func squash(d int32) int32 {
+	if d > 2047 {
+		return 4095
+	}
+	if d < -2047 {
+		return 0
+	}
+	w := d & 127
+	i := (d >> 7) + 16
+	return (sqT[i]*(128-w) + sqT[i+1]*w + 64) >> 7
+}
+
+// stretchTab[p] = ln(p/(1-p)) quantized, for p in [0,4095]. Built by inverting
+// squash once at init.
+var stretchTab [4096]int32
+
+func init() {
+	pi := 0
+	for x := int32(-2047); x <= 2047; x++ {
+		v := squash(x)
+		for pi <= int(v) {
+			stretchTab[pi] = x
+			pi++
+		}
+	}
+	for pi < 4096 {
+		stretchTab[pi] = 2047
+		pi++
+	}
+}
+
+const zeroMixModels = 3 // fine ctx, coarse (agr x len) ctx, global
+const zeroMixSets = 16  // weight vectors selected by list-length regime
+const mixLR = 6         // mixer learning rate
+
+type zeroMixer struct{ w [zeroMixModels]int32 }
+
+func newZeroMixer() zeroMixer {
+	// Init so the initial mix ≈ average of the component logits.
+	return zeroMixer{w: [zeroMixModels]int32{65536 / zeroMixModels,
+		65536 / zeroMixModels, 65536 / zeroMixModels}}
+}
+
+// zeroPred carries the per-voxel rank-0 mix so the caller can code the bit and
+// then update every component + the mixer with the observed bit.
+type zeroPred struct {
+	f0     uint32
+	pr1    int32
+	st     [zeroMixModels]int32
+	mixSel int
+	ctx    uint32
+	bIdx   int
+}
+
+func (m *anvilModel) predictZero(ctx uint32, agr, nSyms int) zeroPred {
+	bIdx := agr*anvilLenBuckets + anvilLenBucket(nSyms)
+	st := [zeroMixModels]int32{
+		stretchTab[ANS_M-m.zeroCtx[ctx].p],
+		stretchTab[ANS_M-m.zeroCtxB[bIdx].p],
+		stretchTab[ANS_M-m.zeroGlobal.p],
+	}
+	mixSel := nSyms
+	if mixSel >= zeroMixSets {
+		mixSel = zeroMixSets - 1
+	}
+	w := &m.zeroMix[mixSel].w
+	dot := w[0]*st[0] + w[1]*st[1] + w[2]*st[2]
+	pr1 := squash(dot >> 16)
+	f0 := uint32(ANS_M - pr1)
+	if f0 < 1 {
+		f0 = 1
+	} else if f0 > ANS_M-1 {
+		f0 = ANS_M - 1
+	}
+	return zeroPred{f0: f0, pr1: pr1, st: st, mixSel: mixSel, ctx: ctx, bIdx: bIdx}
+}
+
+func (m *anvilModel) updateZero(zp zeroPred, bit uint32) {
+	m.zeroCtx[zp.ctx].update(bit, zeroLimit, zeroDelta)
+	m.zeroCtxB[zp.bIdx].update(bit, zeroLimit, zeroDelta)
+	m.zeroGlobal.update(bit, zeroLimit, zeroDelta)
+	err := ((int32(bit) << 12) - zp.pr1) * mixLR
+	w := &m.zeroMix[zp.mixSel].w
+	w[0] += (zp.st[0]*err + 0x8000) >> 16
+	w[1] += (zp.st[1]*err + 0x8000) >> 16
+	w[2] += (zp.st[2]*err + 0x8000) >> 16
+}
+
 // --- bit-level encode (forward record) / decode helpers ---
 
 type anvilBitRec struct {
@@ -309,6 +436,12 @@ type anvilEnc struct{ recs []anvilBitRec }
 func (e *anvilEnc) bit(bc *bitChance, bit, limit, delta uint32) {
 	e.recs = append(e.recs, anvilBitRec{f0: bc.p, bit: uint8(bit)})
 	bc.update(bit, limit, delta)
+}
+
+// bitP records a bit with an externally-computed probability f0 (e.g. a mix),
+// leaving the component estimators to be updated by the caller.
+func (e *anvilEnc) bitP(f0 uint32, bit uint32) {
+	e.recs = append(e.recs, anvilBitRec{f0: f0, bit: uint8(bit)})
 }
 
 func (e *anvilEnc) encodeInt(nz *nzCoder, v uint32) {
@@ -328,6 +461,17 @@ func (e *anvilEnc) encodeInt(nz *nzCoder, v uint32) {
 }
 
 type anvilDec struct{ dec *RANSDecoder }
+
+// bitP decodes a bit coded with an externally-computed probability f0.
+func (d *anvilDec) bitP(f0 uint32) uint32 {
+	slot := d.dec.GetCurrentFreq()
+	if slot < f0 {
+		d.dec.Advance(0, f0)
+		return 0
+	}
+	d.dec.Advance(f0, ANS_M-f0)
+	return 1
+}
 
 func (d *anvilDec) bit(bc *bitChance, limit, delta uint32) uint32 {
 	f0 := bc.p
@@ -569,12 +713,16 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 	// Per-context low-rank bits, then rankNz for the remaining ranks. The rankNz
 	// sentinel is the final remaining rank and means escape.
 	if nSyms > 0 {
+		agr := anvilAgr(w, d, n)
+		zp := m.predictZero(ctx, agr, nSyms)
 		if m.ctxSym0[ctx] == sym {
-			e.bit(&m.zeroCtx[ctx], 0, zeroLimit, zeroDelta)
+			e.bitP(zp.f0, 0)
+			m.updateZero(zp, 0)
 			m.bumpCtx(ctx, 0)
 			return
 		}
-		e.bit(&m.zeroCtx[ctx], 1, zeroLimit, zeroDelta)
+		e.bitP(zp.f0, 1)
+		m.updateZero(zp, 1)
 		if nSyms > 1 {
 			if syms[1] == sym {
 				e.bit(&m.oneCtx[ctx], 0, zeroLimit, zeroDelta)
@@ -606,7 +754,6 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 				break
 			}
 		}
-		agr := anvilAgr(w, d, n)
 		rnz := m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)]
 		if r < 0 {
 			if nSyms <= 3 {
@@ -795,11 +942,15 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []ui
 	nSyms := len(syms)
 
 	if nSyms > 0 {
-		if d.bit(&m.zeroCtx[ctx], zeroLimit, zeroDelta) == 0 {
+		agr := anvilAgr(w, dd, n)
+		zp := m.predictZero(ctx, agr, nSyms)
+		if d.bitP(zp.f0) == 0 {
+			m.updateZero(zp, 0)
 			sym := m.ctxSym0[ctx]
 			m.bumpCtx(ctx, 0)
 			return sym, nil
 		}
+		m.updateZero(zp, 1)
 		if nSyms > 1 && d.bit(&m.oneCtx[ctx], zeroLimit, zeroDelta) == 0 {
 			sym := syms[1]
 			m.bumpCtx(ctx, 1)
@@ -815,7 +966,6 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []ui
 			m.bumpCtx(ctx, 3)
 			return sym, nil
 		}
-		agr := anvilAgr(w, dd, n)
 		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)])
 		escapeRank := 0
 		if nSyms > 3 {
