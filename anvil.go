@@ -376,7 +376,7 @@ func init() {
 }
 
 const zeroMixModels = 4 // fine ctx, coarse (agr x len) ctx, global, world-Y strata
-const zeroMixSets = 48   // weight vectors selected by agr(3) x list-length regime(16)
+const zeroMixSets = 96   // agr(3) x list-length regime(32)
 const mixLR = 6          // mixer learning rate
 const zeroYBuckets = 512 // world-Y strata estimator size (ry clamped)
 
@@ -418,10 +418,10 @@ func (m *anvilModel) predictZero(ctx uint32, agr, nSyms, ry int) zeroPred {
 		stretchTab[ANS_M-m.zeroCtxY[yIdx].p],
 	}
 	lenReg := nSyms
-	if lenReg >= 16 {
-		lenReg = 15
+	if lenReg >= 32 {
+		lenReg = 31
 	}
-	mixSel := agr*16 + lenReg
+	mixSel := agr*32 + lenReg
 	w := &m.zeroMix[mixSel].w
 	var dot int32
 	for i := 0; i < zeroMixModels; i++ {
