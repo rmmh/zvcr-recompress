@@ -1,6 +1,6 @@
 # TODO
 
-Ratio is at **0.4500** (geometric mean, `-percent 5`; 0.4516 at `-percent 2`),
+Ratio is at **0.4511** (geometric mean, `-percent 5`; 0.4528 at `-percent 2`),
 produced by the **AnvilPacker-style rank codec (`anvil.go`), the default**
 (-legacy-pred selects the old path). It replaced the match-coder pipeline that
 the M1/M3/M4/M6 wins below tuned to 0.4903. See `CLAUDE.md` for how to
@@ -9,17 +9,25 @@ measure/verify.
 **AN7 logistic-mix/SSE stack REMOVED for speed (2026-06-20, commit
 `c088c69`).** The PAQ-style logistic mixing + 3-chain SSE/APM stack described in
 the AN7 entry below reached 0.4427 (-percent 5) but cost ~3x throughput
-(encode 31 / decode 35 Mvox/s vs ~94/131 now) — per-voxel it ran N model
+(encode 31 / decode 35 Mvox/s vs ~98/140 now) — per-voxel it ran N model
 predictions + a mixer + N updates + three chained APMs on the hottest loop. A
 bisect (see below) showed no single accidental regression: f670672 (rank-0
 mixing) alone halved speed, then each added mixer input / APM chain shaved a few
 more Mvox/s. Reverted the block codec to the pre-AN7 simple per-context
-rank-0..3 `bitChance` path (state at `aada3c7`) and re-applied only the two
-cheap, speed-neutral wins on top: the **64-block Y-band** folded into the
-context hash (AN9) and into the rankNz escape contexts, plus **adaptive order-1
+rank-0..3 `bitChance` path (state at `aada3c7`). Kept only **adaptive order-1
 palette coding** (`palcode.go` mode 2, separate file, never part of the mixer).
-Net trade: gave up ~1.7% ratio (0.4439 -> 0.4516 at -percent 2) to get ~3x
-encode and ~3.7x decode speed back. The full AN7 design is preserved below and
+Net trade: gave up ~2% ratio (0.4439 -> 0.4528 at -percent 2) to get ~3x encode
+and ~3.7x decode speed back (31/35 -> 98/140 Mvox/s).
+
+The **64-block Y-band** (AN9: folded into the context hash + rankNz escape) was
+re-applied on top first, then **also dropped** (`b631f3d`): on the fast baseline
+it cost ~5-6% throughput (98/140 -> 93/132 Mvox/s) for only 0.27% ratio
+(0.4528 -> 0.4516) — the same context-fragmentation / context-store cache-miss
+mechanism that sank biome-folding, just milder because it is only 6 bands. The
+codec is memory-latency-bound on the random context lookup, so *any* fold that
+multiplies distinct contexts pays speed; Y-band's 0.27% didn't justify it once
+the mixer (which hid the cost) was gone. Both Y-band commits are in git history
+(c18aae0, bbfb2b6) if revisited. The full AN7 design is preserved below and
 in git history (f670672..e30f9a4) if the speed budget ever justifies bringing
 (parts of) it back — the APM chains were the worst speed/ratio trade (~6 Mvox/s
 for ~0.07%) and the rank-0 mixer the most expensive single piece.
@@ -580,8 +588,10 @@ richer context. Roughly in expected-value order:
       the dropped encoder prefetch/unroll for speed.
       - Dead end: *section palette-size K* as a 6th mix model — wash (redundant with
         list-length already in the mix). *mix-component adaptation rate* tuning — neutral.
-- [x] **(AN9) Fold a coarse Y-band into the fine context hash — DONE (0.4453 ->
-      0.4440 at -percent 2).** `anvilCtx` now XORs `ry>>6` (~64-block bands aligning
+- [~] **(AN9) Fold a coarse Y-band into the fine context hash — DONE then REVERTED
+      FOR SPEED (was 0.4453 -> 0.4440 at -percent 2; removed in `b631f3d`, see the
+      session note at the top — cost ~5-6% throughput for 0.27% ratio once the AN7
+      mixer that hid the cost was gone).** `anvilCtx` XORed `ry>>6` (~64-block bands aligning
       with the deepslate/stone/surface/sky strata) into the context key, so each
       context's self-organizing symbol list specializes by depth. Distinct from the
       mixer's per-Y *match-bit* model — this specializes the whole symbol list/rank
