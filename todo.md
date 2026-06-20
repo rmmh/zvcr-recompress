@@ -520,9 +520,23 @@ richer context. Roughly in expected-value order:
         mixer extracts no independent info from a coarser view of identical inputs.
       - *anvilCtxBits 22 -> 23*: 43 bytes, neutral, doubles memory. Keep 22.
       - *mixLR sweep* (4/6/8/10): 6 stays best.
-      Still open: a genuinely *independent* 5th model — clusterCtx (were the 3
-      causal neighbours themselves rank-0 matches, cf. legacy M6 ~0.2%, needs a
-      per-voxel match-status grid); biome/palette-composition; richer mixer gate.
+      **clusterCtx 5th model landed (0.4492 -> 0.4489).** Added a per-region
+      match-status grid (`matchGrid`, fresh-zeroed alongside reconstructedRegion so
+      air/constant sections deterministically read 0 on both sides) feeding a 3-bit
+      context (were W/N/D neighbours each their own rank-0 match) as a 5th mix input.
+      `codeVoxelEnc/Dec` now return the rank-0 match and the caller records it. This
+      de-unrolled the per-voxel loops and dropped the encoder ctx prefetch + 4-wide
+      unroll (speed opt, restorable).
+      **SSE/APM secondary-estimation stage landed (0.4489 -> 0.4478).** After the
+      mixer, refine the probability through lpaq-style adaptive probability maps
+      (interpolated 33-knot tables) blended with the raw mixer output. Three APM
+      contexts stacked: agr-x-len regime (0.4489 -> 0.4485), neighbour match-cluster
+      (-> 0.4479), coarse Y-band (-> 0.4478, marginal). Cheap, lossless, applies to
+      all four rank bits.
+      Net AN7 stack so far: **0.4552 -> 0.4478 at -percent 2**. Gains now ~0.02-0.1%
+      each; the mix+SSE design is saturating. Still open: more independent models
+      (section palette-size K, biome); sequential (vs parallel) APM chaining; restore
+      the dropped encoder prefetch/unroll for speed.
 - [ ] **(AN8) Retire `3dpred.go` once anvil is comfortably ahead.** Legacy is kept
       only for comparison (`-legacy-pred`); when the gap is decisive, drop it (and
       the residual-profile / mode machinery) to shrink the codebase.
