@@ -1,12 +1,12 @@
 # TODO
 
-Ratio is at **0.4438** (geometric mean, `-percent 5`; 0.4453 at `-percent 2`),
+Ratio is at **0.4427** (geometric mean, `-percent 5`; 0.4440 at `-percent 2`),
 produced by the **AnvilPacker-style rank codec (`anvil.go`), the default**
 (-legacy-pred selects the old path). It replaced the match-coder pipeline that
 the M1/M3/M4/M6 wins below tuned to 0.4903. See `CLAUDE.md` for how to
 measure/verify.
 
-**2026-06-20 session (0.4551 -> 0.4438 at -percent 5):** tile32 section-band
+**2026-06-20 session (0.4551 -> 0.4427 at -percent 5):** tile32 section-band
 visitation order; the **AN7 logistic-mixing + SSE/APM stack** on the rank-0..3
 "match" bits (fine ctx + coarse agr×len + global + world-Y strata + neighbour
 match-cluster models, mixer gated by agr×len-regime, three chained APMs); and
@@ -550,6 +550,22 @@ richer context. Roughly in expected-value order:
       each; the mix+SSE design is saturating. Still open: more independent models
       (section palette-size K, biome); sequential (vs parallel) APM chaining; restore
       the dropped encoder prefetch/unroll for speed.
+      - Dead end: *section palette-size K* as a 6th mix model — wash (redundant with
+        list-length already in the mix). *mix-component adaptation rate* tuning — neutral.
+- [x] **(AN9) Fold a coarse Y-band into the fine context hash — DONE (0.4453 ->
+      0.4440 at -percent 2).** `anvilCtx` now XORs `ry>>6` (~64-block bands aligning
+      with the deepslate/stone/surface/sky strata) into the context key, so each
+      context's self-organizing symbol list specializes by depth. Distinct from the
+      mixer's per-Y *match-bit* model — this specializes the whole symbol list/rank
+      distribution. **Sharp optimum at shift 6** (bands of 64): 5:0.4455, **6:0.4440**,
+      7:0.4454, 8:0.4453 — finer over-fragments lists, coarser loses the strata signal.
+      The 64-block bands line up with world-Y strata (bedrock/deepslate y<0, stone,
+      surface, sky). General principle (cf. palette order-1, clusterCtx): fold a coarse
+      *identity-determining* variable into the context; spatial/redundant ones don't help.
+      Next candidate of this kind: **biome** folded into the context (desert sand vs
+      forest grass at the same depth) — needs biome snapshots unpacked into a causal
+      per-4x4x4 grid on both encode+decode; payoff likely modest (most voxels are
+      biome-independent stone/air) but untried.
 - [ ] **(AN8) Retire `3dpred.go` once anvil is comfortably ahead.** Legacy is kept
       only for comparison (`-legacy-pred`); when the gap is decisive, drop it (and
       the residual-profile / mode machinery) to shrink the codebase.
