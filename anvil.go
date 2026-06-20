@@ -135,7 +135,7 @@ type anvilModel struct {
 	// rankNz: non-zero rank coder, conditioned on neighbor agreement (3) x a
 	// coarse bucket of the context-list length (anvilLenBuckets). The rank
 	// distribution's shape depends strongly on how many symbols the context holds.
-	rankNz  [3 * anvilLenBuckets]*nzCoder
+	rankNz  [6 * 3 * anvilLenBuckets]*nzCoder
 	gRankNz *nzCoder // global-list rank coder (first escape)
 	litNz   *nzCoder // literal local-palette index (region-first sighting)
 
@@ -156,6 +156,15 @@ func anvilLenBucket(n int) int {
 		return anvilCtxListCap
 	}
 	return n
+}
+
+// rankNzIdx selects the escape/rank coder by agreement x list-length x Y-band.
+func rankNzIdx(agr, nSyms, ry int) int {
+	yb := int(anvilYBand(ry))
+	if yb > 5 {
+		yb = 5
+	}
+	return (yb*3+agr)*anvilLenBuckets + anvilLenBucket(nSyms)
 }
 
 func newAnvilModel() *anvilModel {
@@ -874,7 +883,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int
 				break
 			}
 		}
-		rnz := m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)]
+		rnz := m.rankNz[rankNzIdx(agr, nSyms, ry)]
 		if r < 0 {
 			if nSyms <= 3 {
 				e.encodeInt(rnz, 0)
@@ -1060,7 +1069,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry, clIdx in
 			}
 			hp.update(1)
 		}
-		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)])
+		q := d.decodeInt(m.rankNz[rankNzIdx(agr, nSyms, ry)])
 		escapeRank := 0
 		if nSyms > 3 {
 			escapeRank = nSyms - 4
