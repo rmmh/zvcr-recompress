@@ -237,12 +237,17 @@ so **no coordinates are stored**. Lossless (`-verify` clean).
         grammar: each prev atom strongly predicts its successor), so top-K bucketing
         keeps the cheap-to-model frequent contexts and *discards* the gain — exactly the
         wrong shape. Don't build it.
-      - **The real win is adaptive (table-free) order-1.** Full order-1 entropy is
-        444KB vs order-0's 619KB — a 28% cut on the atom stream (~0.8% end-to-end) —
-        but ONLY if no tables ship. Needs encoder+decoder to learn per-context counts as
-        they go: an arbitrary-total rANS (or small adaptive range/binary coder) plus
-        forward-simulate-then-reverse-encode. More code, but it's the only version that
-        captures the 0.256 number. Deferred as complex but it's the right target.
+      - [x] **The real win is adaptive (table-free) order-1 — DONE (0.4478 -> 0.4453
+        at -percent 2, ~0.56% end-to-end).** `palcode.go` palette mode 2
+        (`palModeRANS1`): each atom's dictionary rank is coded by an adaptive FLIF
+        integer `nzCoder` (the anvil A3 machinery, record-forward + reverse-rANS)
+        selected by the *previous* atom's rank, capped at `palO1Ctx=128` (+1 entry-
+        start context), reset per entry. No frequency table ships; decoder learns
+        identical stats in lockstep. Mode-1 decode kept for robustness; raw fallback
+        unchanged. Sweep: ctx cap 64:0.4457, **128:0.4453**, 256:0.4455, 512:0.4456.
+        Dead end: splitting the entry-start context by entry-length bucket (block
+        complexity) regressed 145 bytes — start atoms aren't length-dependent enough.
+        Open: order-2 (prev-prev) likely too sparse to warm at this corpus size.
       - Neighbor palettes overlap heavily; delta-coding each entry against a reference
         (prev entry / common base set) is another untried angle.
 - [x] **Constant sections as bare palette refs — DONE (0.5051 -> 0.5047).** A section
