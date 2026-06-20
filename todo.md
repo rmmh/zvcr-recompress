@@ -566,6 +566,22 @@ richer context. Roughly in expected-value order:
       forest grass at the same depth) — needs biome snapshots unpacked into a causal
       per-4x4x4 grid on both encode+decode; payoff likely modest (most voxels are
       biome-independent stone/air) but untried.
+      - **Biome folding TRIED — DEAD END, big regression (0.4439 -> 0.4677 at
+        -percent 2, ~3x slower).** Folded a per-section biome signal into `anvilCtx`
+        (XOR'd a biome value into the key like the Y-band). Used the biome snapshot's
+        `PaletteIndex` as the signal — the only biome identifier that's *safely
+        symmetric*: biome snapshots pass through transcode unchanged, but their atoms
+        can NOT be resolved (the palette table is rebuilt from block sections during
+        encode, so a biome `PaletteIndex` resolves to different/garbage atoms on the
+        two sides). `PaletteIndex` is high-cardinality and arbitrary, so folding it
+        shattered the warm contexts into cold ones — net +5.4% and ~3x slower (cold
+        contexts = cache misses + longer symbol-list scans). Confirms the AN9 lesson
+        from the other side: a *high-cardinality, non-identity* variable fragments
+        rather than specializes, and biome-independence of stone/air means most voxels
+        pay the fragmentation with no signal. A proper test would need a *low-
+        cardinality dense biome id*, which isn't safely reconstructible on decode
+        without re-coding biomes through the rebuilt palette table (separate, larger
+        change). Not worth it; biome is closed for now.
 - [ ] **(AN8) Retire `3dpred.go` once anvil is comfortably ahead.** Legacy is kept
       only for comparison (`-legacy-pred`); when the gap is decisive, drop it (and
       the residual-profile / mode machinery) to shrink the codebase.
