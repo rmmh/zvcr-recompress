@@ -126,7 +126,7 @@ type anvilModel struct {
 	// rankNz: non-zero rank coder, conditioned on neighbor agreement (3) x a
 	// coarse bucket of the context-list length (anvilLenBuckets). The rank
 	// distribution's shape depends strongly on how many symbols the context holds.
-	rankNz  [6 * 3 * anvilLenBuckets]*nzCoder
+	rankNz  [3 * anvilLenBuckets]*nzCoder
 	gRankNz *nzCoder // global-list rank coder (first escape)
 	litNz   *nzCoder // literal local-palette index (region-first sighting)
 
@@ -147,15 +147,6 @@ func anvilLenBucket(n int) int {
 		return anvilCtxListCap
 	}
 	return n
-}
-
-// rankNzIdx selects the escape/rank coder by agreement x list-length x Y-band.
-func rankNzIdx(agr, nSyms, ry int) int {
-	yb := int(anvilYBand(ry))
-	if yb > 5 {
-		yb = 5
-	}
-	return (yb*3+agr)*anvilLenBuckets + anvilLenBucket(nSyms)
 }
 
 func newAnvilModel() *anvilModel {
@@ -249,16 +240,9 @@ func paletteAtoms(e PaletteEntry) []uint16 {
 	return e.Atoms
 }
 
-func anvilCtx(w, d, n, d2 uint16, yb uint32) uint32 {
+func anvilCtx(w, d, n, d2 uint16) uint32 {
 	key := uint64(w) | uint64(d)<<16 | uint64(n)<<32 | uint64(d2)<<48
-	key ^= uint64(yb) * 0x2545F4914F6CDD1D
 	return uint32((key * 0x9E3779B97F4A7C15) >> (64 - anvilCtxBits))
-}
-
-// anvilYBand maps a world-Y to a coarse depth band folded into the context hash,
-// so per-context symbol lists specialize by depth (strata).
-func anvilYBand(ry int) uint32 {
-	return uint32(ry >> 6)
 }
 
 func anvilAgr(w, d, n uint16) int {
@@ -463,8 +447,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 							reconstructedRegion[pidx-1],
 							reconstructedRegion[pidx-262144],
 							reconstructedRegion[pidx-512],
-							reconstructedRegion[pidx-524288],
-							anvilYBand(ry))
+							reconstructedRegion[pidx-524288])
 					}
 					sym := blocks[sectionBase+x]
 					model.codeVoxelEnc(e,
@@ -472,7 +455,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym], ry)
+						sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+1]
@@ -481,7 +464,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym], ry)
+						sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+2]
@@ -490,7 +473,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym], ry)
+						sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+3]
@@ -499,7 +482,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym], ry)
+						sym, predValToLocal[sym])
 				}
 				continue
 			}
@@ -522,7 +505,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 					d2 = reconstructedRegion[idx-524288]
 				}
 				sym := blocks[sectionBase+x]
-				model.codeVoxelEnc(e, w, d, n, d2, sym, predValToLocal[sym], ry)
+				model.codeVoxelEnc(e, w, d, n, d2, sym, predValToLocal[sym])
 			}
 		}
 	}
@@ -571,15 +554,15 @@ const anvilPfDist = 8
 // known ahead of coding it. This does not work on decode (the W neighbor is the
 // value being decoded). The prefetched address is only a hint, so a context
 // derived from an out-of-section neighbor read is harmless.
-func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16, yb uint32) {
-	ctx := anvilCtx(w, d, n, d2, yb)
+func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16) {
+	ctx := anvilCtx(w, d, n, d2)
 	prefetchT0(unsafe.Pointer(&m.ctxSyms[ctx]))
 }
 
 // codeVoxelEnc codes one voxel's symbol and evolves the model. localSym is the
 // symbol's index in the current section palette (for the region-first literal).
-func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16, ry int) {
-	ctx := anvilCtx(w, d, n, d2, anvilYBand(ry))
+func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16) {
+	ctx := anvilCtx(w, d, n, d2)
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
 
@@ -624,7 +607,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 			}
 		}
 		agr := anvilAgr(w, d, n)
-		rnz := m.rankNz[rankNzIdx(agr, nSyms, ry)]
+		rnz := m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)]
 		if r < 0 {
 			if nSyms <= 3 {
 				e.encodeInt(rnz, 0)
@@ -728,7 +711,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette, ry)
+						palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -741,7 +724,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette, ry)
+						palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -754,7 +737,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette, ry)
+						palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -767,7 +750,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette, ry)
+						palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -794,7 +777,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 				if ry > 1 {
 					d2 = reconstructedRegion[idx-524288]
 				}
-				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, palette, ry)
+				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, palette)
 				if derr != nil {
 					return nil, derr
 				}
@@ -806,8 +789,8 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 	return res, nil
 }
 
-func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []uint16, ry int) (uint16, error) {
-	ctx := anvilCtx(w, dd, n, d2, anvilYBand(ry))
+func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []uint16) (uint16, error) {
+	ctx := anvilCtx(w, dd, n, d2)
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
 
@@ -833,7 +816,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []ui
 			return sym, nil
 		}
 		agr := anvilAgr(w, dd, n)
-		q := d.decodeInt(m.rankNz[rankNzIdx(agr, nSyms, ry)])
+		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)])
 		escapeRank := 0
 		if nSyms > 3 {
 			escapeRank = nSyms - 4
