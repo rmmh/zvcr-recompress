@@ -92,6 +92,42 @@ first) so each subtraction is clean:
 | 1     | dirt, gravel, clay                               |
 | 0     | granite, diorite, andesite, tuff (size 64 blobs) |
 
+## Small Ore Shape Enumeration
+
+For small ore sizes (≤10), the continuous parameter space (dir, yOff, noise)
+maps to a **finite** set of distinct voxel shapes after rasterization. Dense
+random sampling (500M+ samples per size) gives these counts:
+
+| Size | Distinct shapes | Entropy (bits) | Max bbox | Bitset fits in |
+|------|-----------------|---------------|----------|----------------|
+| 3    | 34              | 1.5           | 2×2×2    | uint32         |
+| 4    | 87              | 4.8           | 2×3×2    | uint64         |
+| 5    | 154             | —             | 2×3×2    | uint64         |
+| 6    | 188             | —             | 2×3×2    | uint64         |
+| 7    | 520             | 5.8           | 2×4×2    | uint64         |
+| 8    | 556             | 5.5           | 2×4×2    | uint64         |
+| 9    | 5303            | 6.6           | 4×4×4    | [12]byte       |
+| 10   | 9428            | 8.4           | 4×4×4    | [12]byte       |
+
+Sizes 1-2 always produce empty blobs. Sizes 3-8 are fully saturated (no new
+shapes after 20M samples). Sizes 9-10 have a long tail of rare shapes at
+rasterization boundaries but >99% of occurrences are covered by the first
+~4000/~8000 shapes.
+
+Shape catalogs with occurrence counts are in `shapes/shapes_N.txt`, format:
+`hexbitset count` where hexbitset = `[w, h, d, bitmap...]` with bit index
+`x + z*w + y*w*d` (x-fastest). Sorted by descending count.
+
+**Key insight for encoding**: a codebook approach stores each ore body as
+(shape_index, origin_x, origin_y, origin_z, atom_type) instead of per-voxel.
+At the entropy rates above, a size-9 body costs ~6.6 bits for shape selection
+vs ~240+ bits inline in the block codec. With ~168 size-9 bodies per chunk
+(iron_upper alone is 90/chunk), this is a large win if matching works.
+
+**Matching**: to identify a voxel cluster, compute its bounding box, normalize
+to origin, pack the bitset, and do a single map lookup. Sizes 3-8 use a
+`map[uint64]uint16` with zero allocation per lookup.
+
 ## Practical Encoding Strategy
 
 Exact parametric match is expensive for large blobs (too many noise bits) and
