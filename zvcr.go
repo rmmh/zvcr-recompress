@@ -512,6 +512,7 @@ type ZVRegion struct {
 	OreHints        [1024][][]uint16 // version >= 10, [segment][section][y*256+z*16+x], 0 = no hint
 	OreHintParams   []oreParamRecord
 	OreCatParams    []oreCatRecord
+	OreInbandTrig   map[[2]int]map[int]int // -oreinband: [segIdx,secIdx] -> localIdx -> shapeIdx (encode only)
 	Segments        [1024]Segment
 
 	// paletteIndex maps a palette's raw little-endian bytes to its index in
@@ -835,6 +836,12 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 
 		anvilMdl := acquireAnvilModel()
 
+		var inbandIsOre []bool
+		var inbandOreSize []int
+		if oreInbandEnabled {
+			inbandIsOre, inbandOreSize = buildInbandLookup(getBlockClass(zr.ProtocolVersion))
+		}
+
 		// An all-air section whose causal (west/north/down) neighbor planes are
 		// also all air produces a position-independent snapshot: every voxel
 		// matches the air prediction in the same constant context. We compute
@@ -856,7 +863,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 				var snap Snapshot
 				if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, height, cx, cz, sectionIdx) {
 					if emptyAirSnap == nil {
-						s := EncodeSection3DAnvilExpected(origSec, nil, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+						s := EncodeSection3DAnvilExpected(origSec, nil, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl, nil)
 						emptyAirSnap = &s
 					}
 					snap = *emptyAirSnap
@@ -865,7 +872,15 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 					if supportOreHints && len(zr.OreHints[segmentIndex]) > sectionIdx {
 						expected = zr.OreHints[segmentIndex][sectionIdx]
 					}
-					snap = EncodeSection3DAnvilExpected(origSec, expected, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+					var inband *inbandSection
+					if oreInbandEnabled {
+						inband = &inbandSection{
+							isOre:   inbandIsOre,
+							oreSize: inbandOreSize,
+							trigger: zr.OreInbandTrig[[2]int{segmentIndex, sectionIdx}],
+						}
+					}
+					snap = EncodeSection3DAnvilExpected(origSec, expected, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, anvilMdl, inband)
 				}
 				deltaSections[sectionIdx] = []Snapshot{snap}
 			}
@@ -1220,6 +1235,12 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 
 		anvilMdl := acquireAnvilModel()
 
+		var decInband *inbandSection
+		if oreInbandEnabled {
+			isOre, oreSize := buildInbandLookup(getBlockClass(zr.ProtocolVersion))
+			decInband = &inbandSection{isOre: isOre, oreSize: oreSize}
+		}
+
 		var emptyAirPacked []uint64
 		var emptyAirPalIdx uint32
 		haveEmptyAir := false
@@ -1251,7 +1272,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 					if (unpackVersion >= 10 || zr.LoadedVersion >= 10) && len(zr.OreHints[segmentIdx]) > secIdx {
 						expected = zr.OreHints[segmentIdx][secIdx]
 					}
-					unpacked, err = DecodeSection3DAnvilExpected(snap, expected, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, height, anvilMdl)
+					unpacked, err = DecodeSection3DAnvilExpected(snap, expected, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, height, anvilMdl, decInband)
 				} else if snap.DataType == 10 {
 					palEntry := zr.PaletteTable[snap.PaletteIndex]
 					palette := palEntry.Atoms

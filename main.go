@@ -74,6 +74,7 @@ func main() {
 	characterizeOresFlag := flag.Bool("characterize-ores", false, "print ore shape statistics and exit")
 	oreSizeFlag := flag.String("oresize", "", "constrain parametric ore recovery to bodies in this size range, e.g. 60-, -80, 30-80, 64 (default: all)")
 	oreCatFlag := flag.Bool("orecat", false, "EXPERIMENT (regresses ratio; see orecat.go): extract small ore bodies (sizes 3-10) via the baked shape catalog side-channel")
+	oreInbandFlag := flag.Bool("oreinband", false, "EXPERIMENT (see oreinband.go): in-band catalog ore extraction — code the shape decision in the anvil stream at the body's first voxel, storing no position")
 
 	flag.Parse()
 
@@ -87,8 +88,13 @@ func main() {
 		oreSizeMin, oreSizeMax = lo, hi
 	}
 	oreCatEnabled = *oreCatFlag
-	if oreCatEnabled && oreParamEnabled {
-		fmt.Fprintln(os.Stderr, "Error: -orecat and -oresize are mutually exclusive")
+	oreInbandEnabled = *oreInbandFlag
+	if (oreCatEnabled || oreInbandEnabled) && oreParamEnabled {
+		fmt.Fprintln(os.Stderr, "Error: -orecat/-oreinband and -oresize are mutually exclusive")
+		os.Exit(1)
+	}
+	if oreCatEnabled && oreInbandEnabled {
+		fmt.Fprintln(os.Stderr, "Error: -orecat and -oreinband are mutually exclusive")
 		os.Exit(1)
 	}
 
@@ -125,6 +131,7 @@ func main() {
 	}
 	DebugFlagValue = *debugFlag
 	oreFitDebug = debugMap["orefit"]
+	oreInbandDebug = debugMap["oreinband"]
 
 	// Validate mutual exclusivity
 	if (*dumpFlag && *transcodeFlag) || (!*dumpFlag && !*transcodeFlag) {
@@ -547,6 +554,10 @@ func runTranscode(files []string, pred3d bool, verify bool, bench bool, debug ma
 
 	if debug["orefit"] {
 		printOreFitSummary()
+	}
+
+	if debug["oreinband"] {
+		printOreInbandSummary()
 	}
 
 	if stripTrees || stripOres {

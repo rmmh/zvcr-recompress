@@ -70,8 +70,8 @@ type oreParamRecord struct {
 
 func buildOreHints(zr *ZVRegion, blocks *[1024][][]uint16, sectionCount int) ([1024][][]uint16, []oreParamRecord, []oreCatRecord) {
 	var seed [1024][][]uint16
-	// Both ore paths are opt-in (-oresize / -orecat); ordinary runs skip entirely.
-	if !oreParamEnabled && !oreCatEnabled {
+	// All ore paths are opt-in (-oresize / -orecat / -oreinband); ordinary runs skip.
+	if !oreParamEnabled && !oreCatEnabled && !oreInbandEnabled {
 		return seed, nil, nil
 	}
 	bc := getBlockClass(zr.ProtocolVersion)
@@ -97,6 +97,15 @@ func buildOreHints(zr *ZVRegion, blocks *[1024][][]uint16, sectionCount int) ([1
 				seed[seg][secIdx][idx] = atom
 			}
 		}
+	}
+
+	if oreInbandEnabled {
+		// In-band path uses no precomputed overlay or side-channel records: the
+		// trigger map is consumed directly by the anvil encoder, which builds the
+		// skip overlay incrementally as it codes.
+		zr.OreInbandTrig = buildInbandTriggers(&seed, bc, sectionCount)
+		var empty [1024][][]uint16
+		return empty, nil, nil
 	}
 
 	if oreCatEnabled {

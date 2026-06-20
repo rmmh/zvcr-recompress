@@ -190,6 +190,31 @@ ratio**: `-percent 2` baseline **0.4565 → 0.4636 (+1.5%)**.
   scattered ores. Future work must avoid storing positions (predict ore presence
   in-place, code only shape) or target the uncatalogued large blobs (33/64).
 
+### In-band catalog extraction (`-oreinband`, 2026-06-19) — DEAD END, kept opt-in
+
+Acted on the takeaway above: drop the position side-channel entirely and code the
+shape decision *in-band* in the anvil RANS stream (`oreinband.go`). At each body
+trigger — a voxel decoded to a cataloged-size ore atom with no causal same-atom
+face neighbor, which is guaranteed at the raster-first voxel of any component fully
+inside one section — code one adaptive matched-bit; on a hit, code the catalog shape
+index (FLIF int coder) and skip-fill the rest of the body, anchored at the trigger
+so **no coordinates are stored**. Lossless (`-verify` clean).
+
+- **Recovers ~3/4 of orecat's regression but still loses.** `-percent 2` baseline
+  **0.4565 → 0.4583 (+0.39%)**; `-percent 5` **0.4551 → 0.4569 (+0.40%)**. vs orecat's
+  +1.5% — confirming position *was* the dominant cost and in-band kills it.
+- **Why it still regresses:** the residual is the matched-bits (paid at every
+  cataloged-size ore-component entry, matched or not) + shape symbols, which exceed
+  the skip-coding saving. That saving is ~0 because the rank coder already codes
+  ~4-voxel bodies near-free from warm causal context (same finding as orecat's
+  "skip == overlay" result). Sizes 3–10 are not profitable to extract by *any*
+  representation, position or not.
+- **Takeaway:** the small-scattered-ore avenue is now closed from both directions
+  (side-channel *and* in-band). The only remaining ore prize is the uncatalogued
+  large size-33/64 blobs, where skipping N−1 body voxels is real savings — the
+  in-band trigger mechanism would carry over, but needs a parametric (radius/noise)
+  shape coder, not catalog bitset matching.
+
 ## Ratio ideas (prioritized by measured, *zstd-resistant* headroom)
 
 - [x] **Model the palette table — DONE (order-0 rANS, 0.5128 -> 0.5087).** `palcode.go`

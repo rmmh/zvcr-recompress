@@ -82,7 +82,7 @@ func encodeLayerPayloadExpected(zr *ZVRegion, blocks *[1024][][]uint16, expected
 			if expected != nil {
 				expSec = expected[segmentIndex][sectionIdx]
 			}
-			snap := EncodeSection3DAnvilExpected(origSec, expSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, model)
+			snap := EncodeSection3DAnvilExpected(origSec, expSec, zr, cx, cz, sectionIdx, reconstructedRegion, height, &predSeen, &predCounts, &predValToLocal, model, nil)
 			if len(snap.PackedData) == 0 {
 				continue
 			}

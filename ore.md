@@ -146,3 +146,67 @@ residual, which can't be measured without integrating into the codec pipeline.
 The biggest theoretical wins are in the size-33 blobs (dirt/gravel/clay: 67 per
 chunk, 112 voxels each) where parametric encoding at 6 bits saves ~500 bits per
 blob vs raw, even before accounting for partial-match residual savings.
+
+## In-band catalog extraction (`-oreinband`, 2026-06-20) — DEAD END, kept opt-in
+
+The "Key insight for encoding" above assumed inline ore voxels cost ~240+ bits/body,
+making a (shape_index, position) codebook record a large win. That estimate is wrong
+for real data: in pure synthetic rock a size-9 body costs ~240 bits, but in real
+regions an ore cluster keeps the AnvilPacker rank coder's causal context *warm*, so
+scattered specks are coded at a tiny fraction of a bit per voxel. Two experiments
+nail this down.
+
+`-orecat` (side-channel codebook) stored each body as (atom, delta-coded position,
+shape index). Lossless but **+1.5%** at `-percent 2` (0.4565 → 0.4636). Measured
+~5 B/body, dominated entirely by the **position** — the rank coder already pays the
+stone→ore transition once, so the explicit coordinates were a second, redundant
+payment. Skip-coding the matched voxels (omitting them from the block stream) gave
+the *identical* 0.4636, proving the per-voxel match-bits were already near-free and
+the whole regression was position. See `orecat.go`.
+
+`-oreinband` removes the position entirely by coding the shape decision **in the
+anvil RANS stream** at the body's first voxel, anchored there so no coordinates are
+stored (`oreinband.go`). At each "trigger" — a voxel decoded to a cataloged-size ore
+atom with no causal same-atom face neighbor, which is guaranteed at the raster-first
+voxel of any component fully inside one 16³ section — it codes one per-size-class
+adaptive matched-bit; on a hit it codes the catalog shape index (FLIF integer coder)
+and skip-fills the rest of the body. Fully decoder-reconstructible, lossless
+(`-verify` clean).
+
+**Result: still regresses, just less.** `-percent 2` 0.4565 → 0.4583 (**+0.39%**);
+`-percent 5` 0.4551 → 0.4569 (**+0.40%**). Eliminating position recovered ~3/4 of
+orecat's regression (+1.5% → +0.4%), confirming position *was* the dominant cost —
+but it cannot beat baseline.
+
+**Why (`-debug oreinband`, `-percent 2`):** coverage is not the problem. Of 589,831
+cataloged-size bodies (2.24M voxels) we extract 418,351 (71%) and skip-code 1.26M
+voxels = **56% of all cataloged-size ore voxels**. Yet the pre-zstd anvil ANS payload
+*grows* 15.98M → 16.05M (+70 KB) — so it isn't a zstd artifact; the entropy-coded
+stream itself gets bigger. The skipped voxels were nearly free inline, while every
+extracted body costs a matched-bit + a shape index, and for ~3.8-voxel bodies that
+fixed per-body overhead exceeds the per-voxel saving.
+
+| size | triggers | matched | matchRate | unmatched (paid, not extracted) |
+|------|----------|---------|-----------|---------------------------------|
+| 3    | 3,523    | 3,514   | 0.997     | 9       |
+| 7    | 66,051   | 56,790  | 0.860     | 9,261   |
+| 8    | 199,861  | 170,764 | 0.854     | 29,097  |
+| 9    | 358,983  | 187,283 | 0.522     | 171,700 |
+
+210K of the 628K matched-bits (33%) are spent on bodies we *don't* extract
+(spanning-section or shape-not-in-catalog-head), and **size 9 — a near coin-flip at
+0.52 — is 82% of that waste**, ~1 bit each. Sizes with no catalog (33/64) are never
+touched (`isOre` is gated on `catalogForSize`), so no cost is paid there.
+
+**Per-size gating doesn't rescue it.** A sweep over which size classes participate is
+monotone toward baseline but never reaches it: all sizes 0.4583, drop 9 → `{3,7,8}`
+0.4579, best single class `{8}` (85% match) 0.4577 (+44 KB pre-zstd). Every size
+class is individually net-negative.
+
+**Takeaway:** small cataloged ores (sizes 3–10) are unprofitable to extract by *any*
+representation — side-channel, in-band, or selective — because the rank coder codes
+them cheaper than the cheapest possible per-body shape record. The remaining ore
+prize is the uncatalogued large size-33/64 blobs, where skipping N−1 body voxels is
+real savings; the in-band trigger mechanism would carry over there, but needs a
+parametric (radius/noise) shape coder, not catalog bitset matching. Both flags are
+kept opt-in (off by default, default path byte-unchanged) as documented dead-ends.

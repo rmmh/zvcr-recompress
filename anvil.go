@@ -15,7 +15,6 @@ import (
 	"unsafe"
 )
 
-
 const (
 	anvilCtxBits    = 22
 	anvilCtxCount   = 1 << anvilCtxBits
@@ -147,6 +146,13 @@ type anvilModel struct {
 	// approximate parametric overlay.
 	skipExpected bool
 
+	// oreMatch/oreShape drive the in-band ore path (-oreinband): a per-size-class
+	// adaptive "matched" bit at each ore-component trigger, and a per-size-class
+	// FLIF integer coder for the matched body's catalog shape index. Both are part
+	// of the anvil RANS stream and reset per region.
+	oreMatch [oreCatMaxSize + 1]bitChance
+	oreShape [oreCatMaxSize + 1]*nzCoder
+
 	// touched lists every context that has had a symbol inserted in the current
 	// region (recorded once, when its list goes from empty to non-empty). reset()
 	// walks it to clear only the contexts a region actually used, instead of
@@ -170,7 +176,13 @@ func newAnvilModel() *anvilModel {
 	m := &anvilModel{
 		gRankNz:      newNzCoder(),
 		litNz:        newNzCoder(),
-		skipExpected: oreCatEnabled,
+		skipExpected: oreCatEnabled || oreInbandEnabled,
+	}
+	for i := range m.oreMatch {
+		m.oreMatch[i] = newBitChance()
+	}
+	for i := 3; i <= oreCatMaxSize; i++ {
+		m.oreShape[i] = newNzCoder()
 	}
 	m.zeroCtx = make([]bitChance, anvilCtxCount)
 	for i := range m.zeroCtx {
@@ -233,6 +245,15 @@ func (m *anvilModel) reset() {
 	}
 	m.gRankNz.reset()
 	m.litNz.reset()
+
+	for i := range m.oreMatch {
+		m.oreMatch[i] = newBitChance()
+	}
+	for i := 3; i <= oreCatMaxSize; i++ {
+		if m.oreShape[i] != nil {
+			m.oreShape[i].reset()
+		}
+	}
 }
 
 // sharedAnvilModel is reused across all regions. The 352 MB context store is
@@ -433,13 +454,13 @@ func (d *anvilDec) decodeInt(nz *nzCoder) uint32 {
 // model persists across the region. Constant (K==1) sections are emitted as a
 // shared DataType-10 bare palette ref (handled here so they never touch model).
 func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
-	return EncodeSection3DAnvilExpected(blocks, nil, zr, cx, cz, secIdx, reconstructedRegion, height, predSeen, predCounts, predValToLocal, model)
+	return EncodeSection3DAnvilExpected(blocks, nil, zr, cx, cz, secIdx, reconstructedRegion, height, predSeen, predCounts, predValToLocal, model, nil)
 }
 
 // EncodeSection3DAnvilExpected is the same coder with an optional virtual
 // rank-0 expected-symbol stream. expected[i] == 0 means no side prediction for
 // that voxel; non-zero values are tried before the normal context list.
-func EncodeSection3DAnvilExpected(blocks []uint16, expected []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
+func EncodeSection3DAnvilExpected(blocks []uint16, expected []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, height int, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel, inband *inbandSection) Snapshot {
 	var unique []uint16
 	for _, v := range blocks {
 		if !predSeen[v] {
@@ -482,6 +503,12 @@ func EncodeSection3DAnvilExpected(blocks []uint16, expected []uint16, zr *ZVRegi
 		predValToLocal[v] = uint16(i)
 	}
 
+	// In-band ore extraction maintains its own incremental skip overlay, written
+	// at each matched trigger (always raster-earlier than the body voxels it fills).
+	if inband != nil {
+		expected = make([]uint16, 4096)
+	}
+
 	e := &anvilEnc{recs: make([]anvilBitRec, 0, 8192)}
 	for y := range 16 {
 		ry := baseY + y
@@ -489,7 +516,7 @@ func EncodeSection3DAnvilExpected(blocks []uint16, expected []uint16, zr *ZVRegi
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
-			if baseX > 0 && ry > 1 && rz > 0 {
+			if baseX > 0 && ry > 1 && rz > 0 && inband == nil {
 				for x := 0; x < 16; x += 4 {
 					idx := rowBase + x
 					// Prefetch the ctxSyms slice header for a voxel anvilPfDist
@@ -566,7 +593,31 @@ func EncodeSection3DAnvilExpected(blocks []uint16, expected []uint16, zr *ZVRegi
 					d2 = reconstructedRegion[idx-524288]
 				}
 				sym := blocks[sectionBase+x]
-				model.codeVoxelEncExpected(e, w, d, n, d2, expectedAt(expected, sectionBase+x), sym, predValToLocal[sym])
+				li := sectionBase + x
+				model.codeVoxelEncExpected(e, w, d, n, d2, expectedAt(expected, li), sym, predValToLocal[sym])
+				if inband != nil && expected[li] == 0 && int(sym) < len(inband.isOre) && inband.isOre[sym] &&
+					w != sym && d != sym && n != sym {
+					size := inband.oreSize[sym]
+					shapeIdx, matched := inband.trigger[li]
+					mbit := uint32(0)
+					if matched {
+						mbit = 1
+					}
+					e.bit(&model.oreMatch[size], mbit, zeroLimit, zeroDelta)
+					if oreInbandDebug && size <= oreCatMaxSize {
+						oreInbandTrig[size]++
+					}
+					if matched {
+						e.encodeInt(model.oreShape[size], uint32(shapeIdx))
+						cat := catalogForSize(size)
+						fillInbandBody(expected, baseX, baseY, baseZ, cat, shapeIdx, baseX+x, ry, rz, sym)
+						if oreInbandDebug && size <= oreCatMaxSize {
+							oreInbandMatched[size]++
+							// body voxels skip-coded = shape voxels minus the trigger
+							oreInbandSkipVox[size] += int64(len(catalogShapeVoxels(cat.bitsets[shapeIdx])) - 1)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -581,6 +632,9 @@ func EncodeSection3DAnvilExpected(blocks []uint16, expected []uint16, zr *ZVRegi
 		}
 	}
 	ansBytes := enc.Flush()
+	if oreInbandDebug {
+		oreInbandAnsBytes += int64(len(ansBytes))
+	}
 
 	totalLen := 4 + len(ansBytes)
 	serialized := make([]byte, totalLen)
@@ -766,10 +820,10 @@ func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 // DecodeSection3DAnvil decodes a DataType-11 anvil section. palette is the
 // section palette; the model persists across the region (mirrors the encoder).
 func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, height int, model *anvilModel) ([]uint16, error) {
-	return DecodeSection3DAnvilExpected(snap, nil, palette, cx, cz, secIdx, reconstructedRegion, height, model)
+	return DecodeSection3DAnvilExpected(snap, nil, palette, cx, cz, secIdx, reconstructedRegion, height, model, nil)
 }
 
-func DecodeSection3DAnvilExpected(snap Snapshot, expected []uint16, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, height int, model *anvilModel) ([]uint16, error) {
+func DecodeSection3DAnvilExpected(snap Snapshot, expected []uint16, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, height int, model *anvilModel, inband *inbandSection) ([]uint16, error) {
 	if len(snap.PackedData) == 0 {
 		return nil, errors.New("empty PackedData for anvil section")
 	}
@@ -787,6 +841,9 @@ func DecodeSection3DAnvilExpected(snap Snapshot, expected []uint16, palette []ui
 	d := &anvilDec{dec: dec}
 
 	res := make([]uint16, 4096)
+	if inband != nil {
+		expected = make([]uint16, 4096)
+	}
 	baseX, baseY, baseZ := cx*16, secIdx*16, cz*16
 	for y := range 16 {
 		ry := baseY + y
@@ -794,7 +851,7 @@ func DecodeSection3DAnvilExpected(snap Snapshot, expected []uint16, palette []ui
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
-			if baseX > 0 && ry > 1 && rz > 0 {
+			if baseX > 0 && ry > 1 && rz > 0 && inband == nil {
 				for x := 0; x < 16; x += 4 {
 					idx := rowBase + x
 					sym, derr := model.codeVoxelDecExpected(d,
@@ -872,12 +929,21 @@ func DecodeSection3DAnvilExpected(snap Snapshot, expected []uint16, palette []ui
 				if ry > 1 {
 					d2 = reconstructedRegion[idx-524288]
 				}
-				sym, derr := model.codeVoxelDecExpected(d, w, dn, nn, d2, expectedAt(expected, sectionBase+x), palette)
+				li := sectionBase + x
+				sym, derr := model.codeVoxelDecExpected(d, w, dn, nn, d2, expectedAt(expected, li), palette)
 				if derr != nil {
 					return nil, derr
 				}
-				res[sectionBase+x] = sym
+				res[li] = sym
 				reconstructedRegion[idx] = sym
+				if inband != nil && expected[li] == 0 && int(sym) < len(inband.isOre) && inband.isOre[sym] &&
+					w != sym && dn != sym && nn != sym {
+					size := inband.oreSize[sym]
+					if d.bit(&model.oreMatch[size], zeroLimit, zeroDelta) == 1 {
+						shapeIdx := int(d.decodeInt(model.oreShape[size]))
+						fillInbandBody(expected, baseX, baseY, baseZ, catalogForSize(size), shapeIdx, baseX+x, ry, rz, sym)
+					}
+				}
 			}
 		}
 	}
