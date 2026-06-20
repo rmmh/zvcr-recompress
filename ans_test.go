@@ -93,7 +93,6 @@ func TestRegionAnvilRoundtrip(t *testing.T) {
 
 	snapshots := make([]Snapshot, 1024)
 	reconstructedRegion := make([]uint16, 512*height*512)
-	matchGrid := make([]uint8, 512*height*512)
 
 	var predSeen [65536]bool
 	var predCounts [65536]int
@@ -116,12 +115,11 @@ func TestRegionAnvilRoundtrip(t *testing.T) {
 			}
 		}
 
-		snap := EncodeSection3DAnvil(secBlocks, zr, cx, cz, 0, reconstructedRegion, matchGrid, &predSeen, &predCounts, &predValToLocal, model)
+		snap := EncodeSection3DAnvil(secBlocks, zr, cx, cz, 0, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, model)
 		snapshots[segmentIdx] = snap
 	}
 
 	decodedRegion := make([]uint16, 512*height*512)
-	decMatchGrid := make([]uint8, 512*height*512)
 	decModel := acquireAnvilModel()
 
 	for segmentIdx := range 1024 {
@@ -132,7 +130,7 @@ func TestRegionAnvilRoundtrip(t *testing.T) {
 		var unpacked []uint16
 		var err error
 		if snap.DataType == 11 {
-			unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, 0, decodedRegion, decMatchGrid, decModel)
+			unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, 0, decodedRegion, decModel)
 		} else {
 			palette := paletteAtoms(zr.PaletteTable[snap.PaletteIndex])
 			unpacked = make([]uint16, 4096)
@@ -202,7 +200,6 @@ func BenchmarkRegionAnvilEncode(b *testing.B) {
 
 	zr := &ZVRegion{Version: 10}
 	reconstructedRegion := make([]uint16, 512*height*512)
-	matchGrid := make([]uint8, 512*height*512)
 	var predSeen [65536]bool
 	var predCounts [65536]int
 	var predValToLocal [65536]uint16
@@ -234,7 +231,7 @@ func BenchmarkRegionAnvilEncode(b *testing.B) {
 		for segmentIdx := range 1024 {
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
-			_ = EncodeSection3DAnvil(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, matchGrid, &predSeen, &predCounts, &predValToLocal, model)
+			_ = EncodeSection3DAnvil(sections[segmentIdx], zr, cx, cz, 0, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, model)
 		}
 	}
 }
@@ -268,7 +265,6 @@ func BenchmarkRegionAnvilDecode(b *testing.B) {
 
 	zr := &ZVRegion{Version: 10}
 	reconstructedRegion := make([]uint16, 512*height*512)
-	matchGrid := make([]uint8, 512*height*512)
 	var predSeen [65536]bool
 	var predCounts [65536]int
 	var predValToLocal [65536]uint16
@@ -289,11 +285,10 @@ func BenchmarkRegionAnvilDecode(b *testing.B) {
 				}
 			}
 		}
-		snapshots[segmentIdx] = EncodeSection3DAnvil(secBlocks, zr, cx, cz, 0, reconstructedRegion, matchGrid, &predSeen, &predCounts, &predValToLocal, model)
+		snapshots[segmentIdx] = EncodeSection3DAnvil(secBlocks, zr, cx, cz, 0, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, model)
 	}
 
 	decodedRegion := make([]uint16, 512*height*512)
-	decMatchGrid := make([]uint8, 512*height*512)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -306,7 +301,7 @@ func BenchmarkRegionAnvilDecode(b *testing.B) {
 			cz := segmentIdx % 32
 			snap := snapshots[segmentIdx]
 			if snap.DataType == 11 {
-				_, _ = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, 0, decodedRegion, decMatchGrid, decModel)
+				_, _ = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, 0, decodedRegion, decModel)
 			}
 		}
 	}

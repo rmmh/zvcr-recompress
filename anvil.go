@@ -123,15 +123,6 @@ type anvilModel struct {
 	twoCtx   []bitChance
 	threeCtx []bitChance
 
-	// Logistic-mix fields (AN7), one per low-rank bit position. Each bundles a
-	// coarse (agr x len) estimator, a world-Y estimator, a global rate, and
-	// per-(agr x len) learned mixer weights; the fine per-context estimator
-	// (zeroCtx/oneCtx) is supplied at predict time. Small; reset fully each region.
-	zeroField  mixField // rank-0 "match" bit
-	oneField   mixField // rank-1 bit (coded only when rank-0 missed)
-	twoField   mixField // rank-2 bit
-	threeField mixField // rank-3 bit
-
 	// rankNz: non-zero rank coder, conditioned on neighbor agreement (3) x a
 	// coarse bucket of the context-list length (anvilLenBuckets). The rank
 	// distribution's shape depends strongly on how many symbols the context holds.
@@ -188,10 +179,6 @@ func newAnvilModel() *anvilModel {
 	for i := range m.threeCtx {
 		m.threeCtx[i] = newBitChance()
 	}
-	m.zeroField = newMixField()
-	m.oneField = newMixField()
-	m.twoField = newMixField()
-	m.threeField = newMixField()
 	for i := range m.rankNz {
 		m.rankNz[i] = newNzCoder()
 	}
@@ -231,11 +218,6 @@ func (m *anvilModel) reset() {
 	}
 	m.gRankNz.reset()
 	m.litNz.reset()
-
-	m.zeroField.reset()
-	m.oneField.reset()
-	m.twoField.reset()
-	m.threeField.reset()
 }
 
 // sharedAnvilModel is reused across all regions. The 352 MB context store is
@@ -331,252 +313,6 @@ func (m *anvilModel) bumpGlobal(g int) {
 	}
 }
 
-// --- logistic mixing (AN7/M8) for the dominant rank-0 "match" bit ---
-//
-// The rank-0 bit (is a voxel its context's top-ranked symbol?) is the single
-// biggest decision. Instead of one count-limited estimator per fine context we
-// mix several component probabilities in the logistic (stretch) domain with a
-// learned per-mixer-context weight vector (PAQ/lpaq style). Each component stays
-// warm/dense; the mixer captures interactions a crossed context can't afford.
-// Encoder and decoder compute the identical mix and update identically.
-
-var sqT = [33]int32{1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747,
-	1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4022, 4050,
-	4068, 4079, 4085, 4089, 4092, 4093, 4094}
-
-// squash maps a stretched value d (logit, ~[-2047,2047]) back to a probability
-// in [0,4095] (the ANS_M=4096 scale). Inverse of stretch.
-func squash(d int32) int32 {
-	if d > 2047 {
-		return 4095
-	}
-	if d < -2047 {
-		return 0
-	}
-	w := d & 127
-	i := (d >> 7) + 16
-	return (sqT[i]*(128-w) + sqT[i+1]*w + 64) >> 7
-}
-
-// stretchTab[p] = ln(p/(1-p)) quantized, for p in [0,4095]. Built by inverting
-// squash once at init.
-var stretchTab [4096]int32
-
-func init() {
-	pi := 0
-	for x := int32(-2047); x <= 2047; x++ {
-		v := squash(x)
-		for pi <= int(v) {
-			stretchTab[pi] = x
-			pi++
-		}
-	}
-	for pi < 4096 {
-		stretchTab[pi] = 2047
-		pi++
-	}
-}
-
-const zeroMixModels = 5  // fine ctx, coarse (agr x len), global, world-Y, neighbour match-cluster
-const zeroMixSets = 96   // agr(3) x list-length regime(32)
-const mixLR = 6          // mixer learning rate
-const zeroYBuckets = 512 // world-Y strata estimator size (ry clamped)
-
-type zeroMixer struct{ w [zeroMixModels]int32 }
-
-func newZeroMixer() zeroMixer {
-	// Init so the initial mix ≈ average of the component logits.
-	var z zeroMixer
-	for i := range z.w {
-		z.w[i] = 65536 / zeroMixModels
-	}
-	return z
-}
-
-// apm is an adaptive probability map (SSE): it refines a probability through a
-// per-context interpolated table indexed by the stretched input probability,
-// correcting systematic miscalibration of the mixer output (PAQ/lpaq style).
-type apm struct {
-	t []uint16 // n contexts x 33 interpolation knots, P(bit1) scaled to 65535
-}
-
-const apmRate = 7
-
-func newAPM(n int) apm {
-	a := apm{t: make([]uint16, n*33)}
-	for i := 0; i < n; i++ {
-		for j := 0; j < 33; j++ {
-			a.t[i*33+j] = uint16(squash(int32((j-16)*128)) * 16)
-		}
-	}
-	return a
-}
-
-// refine maps mixed P(bit1) pr1 (0..4095) through context cxt, returning the
-// refined P(bit1) (0..4095) and the lower table index for the matching update.
-func (a *apm) refine(pr1 int32, cxt int) (int32, int) {
-	s := stretchTab[pr1] + 2048 // 1..4095
-	w := s & 127
-	idx := int(s>>7) + cxt*33
-	ref := (int32(a.t[idx])*(128-w) + int32(a.t[idx+1])*w) >> 11
-	if ref < 1 {
-		ref = 1
-	} else if ref > ANS_M-1 {
-		ref = ANS_M - 1
-	}
-	return ref, idx
-}
-
-func (a *apm) update(idx int, bit uint32) {
-	var target int32
-	if bit == 1 {
-		target = 65535
-	}
-	v0 := int32(a.t[idx])
-	a.t[idx] = uint16(v0 + ((target - v0) >> apmRate))
-	v1 := int32(a.t[idx+1])
-	a.t[idx+1] = uint16(v1 + ((target - v1) >> apmRate))
-}
-
-const apmCtxCount = zeroMixSets // APM context = same agr x len-regime selector
-
-// mixField bundles the per-bit-position mix components (coarse agr x len, world-Y,
-// global) and the learned per-(agr x len) mixer weights. The fine per-context
-// estimator is supplied at predict time so the big anvilCtxCount arrays
-// (zeroCtx/oneCtx) stay separate and touched-reset.
-type mixField struct {
-	sse     apm          // secondary estimation, context = agr x len regime
-	sse2    apm          // secondary estimation, context = neighbour match-cluster
-	sse3    apm          // secondary estimation, context = coarse world-Y band
-	coarse  []bitChance  // agr x len
-	yctx    []bitChance  // world-Y
-	cluster [8]bitChance // 3-bit pattern of W/N/D-neighbour rank-0 match status
-	global  bitChance
-	mix     [zeroMixSets]zeroMixer
-}
-
-func newMixField() mixField {
-	var f mixField
-	f.sse = newAPM(apmCtxCount)
-	f.sse2 = newAPM(8)
-	f.sse3 = newAPM(40)
-	f.coarse = make([]bitChance, 3*anvilLenBuckets)
-	for i := range f.coarse {
-		f.coarse[i] = newBitChance()
-	}
-	f.yctx = make([]bitChance, zeroYBuckets)
-	for i := range f.yctx {
-		f.yctx[i] = newBitChance()
-	}
-	for i := range f.cluster {
-		f.cluster[i] = newBitChance()
-	}
-	f.global = newBitChance()
-	for i := range f.mix {
-		f.mix[i] = newZeroMixer()
-	}
-	return f
-}
-
-func (f *mixField) reset() {
-	f.sse = newAPM(apmCtxCount)
-	f.sse2 = newAPM(8)
-	f.sse3 = newAPM(40)
-	for i := range f.coarse {
-		f.coarse[i] = newBitChance()
-	}
-	for i := range f.yctx {
-		f.yctx[i] = newBitChance()
-	}
-	for i := range f.cluster {
-		f.cluster[i] = newBitChance()
-	}
-	f.global = newBitChance()
-	for i := range f.mix {
-		f.mix[i] = newZeroMixer()
-	}
-}
-
-// mixPred carries one mixed prediction so the caller can code the bit then update
-// every component + the mixer with the observed bit.
-type mixPred struct {
-	f0     uint32
-	pr1    int32
-	st     [zeroMixModels]int32
-	fine   *bitChance
-	field  *mixField
-	mixSel int
-	bIdx   int
-	yIdx   int
-	clIdx   int
-	apmIdx  int
-	apmIdx2 int
-	apmIdx3 int
-}
-
-// mixIndices computes the shared coarse/Y/mixer-selection indices for a voxel.
-func mixIndices(agr, nSyms, ry int) (bIdx, yIdx, mixSel int) {
-	bIdx = agr*anvilLenBuckets + anvilLenBucket(nSyms)
-	yIdx = ry
-	if yIdx < 0 {
-		yIdx = 0
-	} else if yIdx >= zeroYBuckets {
-		yIdx = zeroYBuckets - 1
-	}
-	lenReg := nSyms
-	if lenReg >= 32 {
-		lenReg = 31
-	}
-	mixSel = agr*32 + lenReg
-	return
-}
-
-func (f *mixField) predict(fine *bitChance, clIdx, bIdx, yIdx, mixSel int) mixPred {
-	st := [zeroMixModels]int32{
-		stretchTab[ANS_M-fine.p],
-		stretchTab[ANS_M-f.coarse[bIdx].p],
-		stretchTab[ANS_M-f.global.p],
-		stretchTab[ANS_M-f.yctx[yIdx].p],
-		stretchTab[ANS_M-f.cluster[clIdx].p],
-	}
-	w := &f.mix[mixSel].w
-	var dot int32
-	for i := 0; i < zeroMixModels; i++ {
-		dot += w[i] * st[i]
-	}
-	pr1 := squash(dot >> 16)
-	// Secondary estimation (SSE/APM): refine the mixed probability through a
-	// learned per-(agr x len) calibration map. Mix the refined estimate with the
-	// raw mixer output (3:1) for stability, as in lpaq.
-	ref, apmIdx := f.sse.refine(pr1, mixSel)
-	ref2, apmIdx2 := f.sse2.refine(pr1, clIdx)
-	ref3, apmIdx3 := f.sse3.refine(pr1, yIdx>>4)
-	pf := (pr1 + ref + ref2 + ref3) >> 2
-	f0 := uint32(ANS_M - pf)
-	if f0 < 1 {
-		f0 = 1
-	} else if f0 > ANS_M-1 {
-		f0 = ANS_M - 1
-	}
-	return mixPred{f0: f0, pr1: pr1, st: st, fine: fine, field: f, mixSel: mixSel, bIdx: bIdx, yIdx: yIdx, clIdx: clIdx, apmIdx: apmIdx, apmIdx2: apmIdx2, apmIdx3: apmIdx3}
-}
-
-func (mp *mixPred) update(bit uint32) {
-	mp.fine.update(bit, zeroLimit, zeroDelta)
-	mp.field.coarse[mp.bIdx].update(bit, zeroLimit, zeroDelta)
-	mp.field.global.update(bit, zeroLimit, zeroDelta)
-	mp.field.yctx[mp.yIdx].update(bit, zeroLimit, zeroDelta)
-	mp.field.cluster[mp.clIdx].update(bit, zeroLimit, zeroDelta)
-	mp.field.sse.update(mp.apmIdx, bit)
-	mp.field.sse2.update(mp.apmIdx2, bit)
-	mp.field.sse3.update(mp.apmIdx3, bit)
-	err := ((int32(bit) << 12) - mp.pr1) * mixLR
-	w := &mp.field.mix[mp.mixSel].w
-	for i := 0; i < zeroMixModels; i++ {
-		w[i] += (mp.st[i]*err + 0x8000) >> 16
-	}
-}
-
 // --- bit-level encode (forward record) / decode helpers ---
 
 type anvilBitRec struct {
@@ -589,12 +325,6 @@ type anvilEnc struct{ recs []anvilBitRec }
 func (e *anvilEnc) bit(bc *bitChance, bit, limit, delta uint32) {
 	e.recs = append(e.recs, anvilBitRec{f0: bc.p, bit: uint8(bit)})
 	bc.update(bit, limit, delta)
-}
-
-// bitP records a bit with an externally-computed probability f0 (e.g. a mix),
-// leaving the component estimators to be updated by the caller.
-func (e *anvilEnc) bitP(f0 uint32, bit uint32) {
-	e.recs = append(e.recs, anvilBitRec{f0: f0, bit: uint8(bit)})
 }
 
 func (e *anvilEnc) encodeInt(nz *nzCoder, v uint32) {
@@ -614,17 +344,6 @@ func (e *anvilEnc) encodeInt(nz *nzCoder, v uint32) {
 }
 
 type anvilDec struct{ dec *RANSDecoder }
-
-// bitP decodes a bit coded with an externally-computed probability f0.
-func (d *anvilDec) bitP(f0 uint32) uint32 {
-	slot := d.dec.GetCurrentFreq()
-	if slot < f0 {
-		d.dec.Advance(0, f0)
-		return 0
-	}
-	d.dec.Advance(f0, ANS_M-f0)
-	return 1
-}
 
 func (d *anvilDec) bit(bc *bitChance, limit, delta uint32) uint32 {
 	f0 := bc.p
@@ -685,7 +404,7 @@ func forEachAnvilSection(sectionCount int, visit func(segmentIndex, sectionIdx i
 // EncodeSection3DAnvil encodes a section with the AnvilPacker-style rank codec.
 // model persists across the region. Constant (K==1) sections are emitted as a
 // shared DataType-10 bare palette ref (handled here so they never touch model).
-func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, matchGrid []uint8, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
+func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
 	var unique []uint16
 	for _, v := range blocks {
 		if !predSeen[v] {
@@ -735,38 +454,75 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
-			interior := baseX > 0 && ry > 1 && rz > 0
+			if baseX > 0 && ry > 1 && rz > 0 {
+				for x := 0; x < 16; x += 4 {
+					idx := rowBase + x
+					if px := x + anvilPfDist; px < 16 {
+						pidx := rowBase + px
+						model.prefetchCtx(
+							reconstructedRegion[pidx-1],
+							reconstructedRegion[pidx-262144],
+							reconstructedRegion[pidx-512],
+							reconstructedRegion[pidx-524288],
+							anvilYBand(ry))
+					}
+					sym := blocks[sectionBase+x]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym], ry)
+
+					idx++
+					sym = blocks[sectionBase+x+1]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym], ry)
+
+					idx++
+					sym = blocks[sectionBase+x+2]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym], ry)
+
+					idx++
+					sym = blocks[sectionBase+x+3]
+					model.codeVoxelEnc(e,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						sym, predValToLocal[sym], ry)
+				}
+				continue
+			}
 			for x := range 16 {
 				idx := rowBase + x
-				var w, d, n, d2 uint16
-				var clIdx int
-				if interior {
+				w := uint16(0)
+				if baseX+x > 0 {
 					w = reconstructedRegion[idx-1]
+				}
+				d := uint16(0)
+				if ry > 0 {
 					d = reconstructedRegion[idx-262144]
+				}
+				n := uint16(0)
+				if rz > 0 {
 					n = reconstructedRegion[idx-512]
+				}
+				d2 := uint16(0)
+				if ry > 1 {
 					d2 = reconstructedRegion[idx-524288]
-					clIdx = int(matchGrid[idx-1]) | int(matchGrid[idx-512])<<1 | int(matchGrid[idx-262144])<<2
-				} else {
-					if baseX+x > 0 {
-						w = reconstructedRegion[idx-1]
-						clIdx |= int(matchGrid[idx-1])
-					}
-					if ry > 0 {
-						d = reconstructedRegion[idx-262144]
-						clIdx |= int(matchGrid[idx-262144]) << 2
-					}
-					if rz > 0 {
-						n = reconstructedRegion[idx-512]
-						clIdx |= int(matchGrid[idx-512]) << 1
-					}
-					if ry > 1 {
-						d2 = reconstructedRegion[idx-524288]
-					}
 				}
 				sym := blocks[sectionBase+x]
-				if model.codeVoxelEnc(e, w, d, n, d2, ry, clIdx, sym, predValToLocal[sym]) {
-					matchGrid[idx] = 1
-				}
+				model.codeVoxelEnc(e, w, d, n, d2, sym, predValToLocal[sym], ry)
 			}
 		}
 	}
@@ -822,9 +578,7 @@ func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16, yb uint32) {
 
 // codeVoxelEnc codes one voxel's symbol and evolves the model. localSym is the
 // symbol's index in the current section palette (for the region-first literal).
-// codeVoxelEnc returns whether the voxel matched its context's rank-0 symbol
-// (used by the caller to update the neighbour match-status grid).
-func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int, sym, localSym uint16) bool {
+func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16, ry int) {
 	ctx := anvilCtx(w, d, n, d2, anvilYBand(ry))
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
@@ -832,49 +586,35 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int
 	// Per-context low-rank bits, then rankNz for the remaining ranks. The rankNz
 	// sentinel is the final remaining rank and means escape.
 	if nSyms > 0 {
-		agr := anvilAgr(w, d, n)
-		bIdx, yIdx, mixSel := mixIndices(agr, nSyms, ry)
-		zp := m.zeroField.predict(&m.zeroCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 		if m.ctxSym0[ctx] == sym {
-			e.bitP(zp.f0, 0)
-			zp.update(0)
+			e.bit(&m.zeroCtx[ctx], 0, zeroLimit, zeroDelta)
 			m.bumpCtx(ctx, 0)
-			return true
+			return
 		}
-		e.bitP(zp.f0, 1)
-		zp.update(1)
+		e.bit(&m.zeroCtx[ctx], 1, zeroLimit, zeroDelta)
 		if nSyms > 1 {
-			op := m.oneField.predict(&m.oneCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if syms[1] == sym {
-				e.bitP(op.f0, 0)
-				op.update(0)
+				e.bit(&m.oneCtx[ctx], 0, zeroLimit, zeroDelta)
 				m.bumpCtx(ctx, 1)
-				return false
+				return
 			}
-			e.bitP(op.f0, 1)
-			op.update(1)
+			e.bit(&m.oneCtx[ctx], 1, zeroLimit, zeroDelta)
 		}
 		if nSyms > 2 {
-			tp := m.twoField.predict(&m.twoCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if syms[2] == sym {
-				e.bitP(tp.f0, 0)
-				tp.update(0)
+				e.bit(&m.twoCtx[ctx], 0, zeroLimit, zeroDelta)
 				m.bumpCtx(ctx, 2)
-				return false
+				return
 			}
-			e.bitP(tp.f0, 1)
-			tp.update(1)
+			e.bit(&m.twoCtx[ctx], 1, zeroLimit, zeroDelta)
 		}
 		if nSyms > 3 {
-			hp := m.threeField.predict(&m.threeCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if syms[3] == sym {
-				e.bitP(hp.f0, 0)
-				hp.update(0)
+				e.bit(&m.threeCtx[ctx], 0, zeroLimit, zeroDelta)
 				m.bumpCtx(ctx, 3)
-				return false
+				return
 			}
-			e.bitP(hp.f0, 1)
-			hp.update(1)
+			e.bit(&m.threeCtx[ctx], 1, zeroLimit, zeroDelta)
 		}
 		r := -1
 		for j := 4; j < nSyms; j++ {
@@ -883,6 +623,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int
 				break
 			}
 		}
+		agr := anvilAgr(w, d, n)
 		rnz := m.rankNz[rankNzIdx(agr, nSyms, ry)]
 		if r < 0 {
 			if nSyms <= 3 {
@@ -893,7 +634,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int
 		} else {
 			e.encodeInt(rnz, uint32(r-4))
 			m.bumpCtx(ctx, r)
-			return false
+			return
 		}
 	}
 
@@ -910,7 +651,6 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int
 		m.gFreq = append(m.gFreq, 1)
 	}
 	m.insertCtx(ctx, sym)
-	return false
 }
 
 // insertCtx appends sym (freq 1) to a context list. If the list is full, replace
@@ -955,7 +695,7 @@ func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 
 // DecodeSection3DAnvil decodes a DataType-11 anvil section. palette is the
 // section palette; the model persists across the region (mirrors the encoder).
-func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, matchGrid []uint8, model *anvilModel) ([]uint16, error) {
+func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, model *anvilModel) ([]uint16, error) {
 	if len(snap.PackedData) == 0 {
 		return nil, errors.New("empty PackedData for anvil section")
 	}
@@ -980,95 +720,119 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
-			interior := baseX > 0 && ry > 1 && rz > 0
+			if baseX > 0 && ry > 1 && rz > 0 {
+				for x := 0; x < 16; x += 4 {
+					idx := rowBase + x
+					sym, derr := model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette, ry)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x] = sym
+					reconstructedRegion[idx] = sym
+
+					idx++
+					sym, derr = model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette, ry)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x+1] = sym
+					reconstructedRegion[idx] = sym
+
+					idx++
+					sym, derr = model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette, ry)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x+2] = sym
+					reconstructedRegion[idx] = sym
+
+					idx++
+					sym, derr = model.codeVoxelDec(d,
+						reconstructedRegion[idx-1],
+						reconstructedRegion[idx-262144],
+						reconstructedRegion[idx-512],
+						reconstructedRegion[idx-524288],
+						palette, ry)
+					if derr != nil {
+						return nil, derr
+					}
+					res[sectionBase+x+3] = sym
+					reconstructedRegion[idx] = sym
+				}
+				continue
+			}
 			for x := range 16 {
 				idx := rowBase + x
-				var w, dn, nn, d2 uint16
-				var clIdx int
-				if interior {
+				w := uint16(0)
+				if baseX+x > 0 {
 					w = reconstructedRegion[idx-1]
-					dn = reconstructedRegion[idx-262144]
-					nn = reconstructedRegion[idx-512]
-					d2 = reconstructedRegion[idx-524288]
-					clIdx = int(matchGrid[idx-1]) | int(matchGrid[idx-512])<<1 | int(matchGrid[idx-262144])<<2
-				} else {
-					if baseX+x > 0 {
-						w = reconstructedRegion[idx-1]
-						clIdx |= int(matchGrid[idx-1])
-					}
-					if ry > 0 {
-						dn = reconstructedRegion[idx-262144]
-						clIdx |= int(matchGrid[idx-262144]) << 2
-					}
-					if rz > 0 {
-						nn = reconstructedRegion[idx-512]
-						clIdx |= int(matchGrid[idx-512]) << 1
-					}
-					if ry > 1 {
-						d2 = reconstructedRegion[idx-524288]
-					}
 				}
-				sym, matched, derr := model.codeVoxelDec(d, w, dn, nn, d2, ry, clIdx, palette)
+				dn := uint16(0)
+				if ry > 0 {
+					dn = reconstructedRegion[idx-262144]
+				}
+				nn := uint16(0)
+				if rz > 0 {
+					nn = reconstructedRegion[idx-512]
+				}
+				d2 := uint16(0)
+				if ry > 1 {
+					d2 = reconstructedRegion[idx-524288]
+				}
+				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, palette, ry)
 				if derr != nil {
 					return nil, derr
 				}
 				res[sectionBase+x] = sym
 				reconstructedRegion[idx] = sym
-				if matched {
-					matchGrid[idx] = 1
-				}
 			}
 		}
 	}
 	return res, nil
 }
 
-func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry, clIdx int, palette []uint16) (uint16, bool, error) {
+func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []uint16, ry int) (uint16, error) {
 	ctx := anvilCtx(w, dd, n, d2, anvilYBand(ry))
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
 
 	if nSyms > 0 {
-		agr := anvilAgr(w, dd, n)
-		bIdx, yIdx, mixSel := mixIndices(agr, nSyms, ry)
-		zp := m.zeroField.predict(&m.zeroCtx[ctx], clIdx, bIdx, yIdx, mixSel)
-		if d.bitP(zp.f0) == 0 {
-			zp.update(0)
+		if d.bit(&m.zeroCtx[ctx], zeroLimit, zeroDelta) == 0 {
 			sym := m.ctxSym0[ctx]
 			m.bumpCtx(ctx, 0)
-			return sym, true, nil
+			return sym, nil
 		}
-		zp.update(1)
-		if nSyms > 1 {
-			op := m.oneField.predict(&m.oneCtx[ctx], clIdx, bIdx, yIdx, mixSel)
-			if d.bitP(op.f0) == 0 {
-				op.update(0)
-				sym := syms[1]
-				m.bumpCtx(ctx, 1)
-				return sym, false, nil
-			}
-			op.update(1)
+		if nSyms > 1 && d.bit(&m.oneCtx[ctx], zeroLimit, zeroDelta) == 0 {
+			sym := syms[1]
+			m.bumpCtx(ctx, 1)
+			return sym, nil
 		}
-		if nSyms > 2 {
-			tp := m.twoField.predict(&m.twoCtx[ctx], clIdx, bIdx, yIdx, mixSel)
-			if d.bitP(tp.f0) == 0 {
-				tp.update(0)
-				sym := syms[2]
-				m.bumpCtx(ctx, 2)
-				return sym, false, nil
-			}
-			tp.update(1)
+		if nSyms > 2 && d.bit(&m.twoCtx[ctx], zeroLimit, zeroDelta) == 0 {
+			sym := syms[2]
+			m.bumpCtx(ctx, 2)
+			return sym, nil
 		}
-		if nSyms > 3 {
-			hp := m.threeField.predict(&m.threeCtx[ctx], clIdx, bIdx, yIdx, mixSel)
-			if d.bitP(hp.f0) == 0 {
-				hp.update(0)
-				sym := syms[3]
-				m.bumpCtx(ctx, 3)
-				return sym, false, nil
-			}
-			hp.update(1)
+		if nSyms > 3 && d.bit(&m.threeCtx[ctx], zeroLimit, zeroDelta) == 0 {
+			sym := syms[3]
+			m.bumpCtx(ctx, 3)
+			return sym, nil
 		}
+		agr := anvilAgr(w, dd, n)
 		q := d.decodeInt(m.rankNz[rankNzIdx(agr, nSyms, ry)])
 		escapeRank := 0
 		if nSyms > 3 {
@@ -1078,7 +842,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry, clIdx in
 			r := int(q) + 4
 			sym := syms[r]
 			m.bumpCtx(ctx, r)
-			return sym, false, nil
+			return sym, nil
 		}
 		// q == len-4: escape to the global list.
 	}
@@ -1093,7 +857,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry, clIdx in
 		// Region-first literal: a local palette index.
 		lit := d.decodeInt(m.litNz)
 		if int(lit) >= len(palette) {
-			return 0, false, fmt.Errorf("anvil literal index %d out of palette range %d", lit, len(palette))
+			return 0, fmt.Errorf("anvil literal index %d out of palette range %d", lit, len(palette))
 		}
 		sym = palette[lit]
 		m.gPos[sym] = int32(len(m.gList))
@@ -1101,7 +865,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry, clIdx in
 		m.gFreq = append(m.gFreq, 1)
 	}
 	m.insertCtx(ctx, sym)
-	return sym, false, nil
+	return sym, nil
 }
 
 func packBytesToUint64(b []byte) []uint64 {
