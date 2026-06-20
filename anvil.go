@@ -361,7 +361,7 @@ func init() {
 	}
 }
 
-const zeroMixModels = 4 // fine ctx, coarse (agr x len) ctx, global, world-Y strata
+const zeroMixModels = 5 // fine ctx, coarse (agr x len), global, world-Y, neighbour match-cluster
 const zeroMixSets = 96   // agr(3) x list-length regime(32)
 const mixLR = 6          // mixer learning rate
 const zeroYBuckets = 512 // world-Y strata estimator size (ry clamped)
@@ -382,10 +382,11 @@ func newZeroMixer() zeroMixer {
 // estimator is supplied at predict time so the big anvilCtxCount arrays
 // (zeroCtx/oneCtx) stay separate and touched-reset.
 type mixField struct {
-	coarse []bitChance // agr x len
-	yctx   []bitChance // world-Y
-	global bitChance
-	mix    [zeroMixSets]zeroMixer
+	coarse  []bitChance  // agr x len
+	yctx    []bitChance  // world-Y
+	cluster [8]bitChance // 3-bit pattern of W/N/D-neighbour rank-0 match status
+	global  bitChance
+	mix     [zeroMixSets]zeroMixer
 }
 
 func newMixField() mixField {
@@ -397,6 +398,9 @@ func newMixField() mixField {
 	f.yctx = make([]bitChance, zeroYBuckets)
 	for i := range f.yctx {
 		f.yctx[i] = newBitChance()
+	}
+	for i := range f.cluster {
+		f.cluster[i] = newBitChance()
 	}
 	f.global = newBitChance()
 	for i := range f.mix {
@@ -411,6 +415,9 @@ func (f *mixField) reset() {
 	}
 	for i := range f.yctx {
 		f.yctx[i] = newBitChance()
+	}
+	for i := range f.cluster {
+		f.cluster[i] = newBitChance()
 	}
 	f.global = newBitChance()
 	for i := range f.mix {
@@ -429,6 +436,7 @@ type mixPred struct {
 	mixSel int
 	bIdx   int
 	yIdx   int
+	clIdx  int
 }
 
 // mixIndices computes the shared coarse/Y/mixer-selection indices for a voxel.
@@ -448,12 +456,13 @@ func mixIndices(agr, nSyms, ry int) (bIdx, yIdx, mixSel int) {
 	return
 }
 
-func (f *mixField) predict(fine *bitChance, bIdx, yIdx, mixSel int) mixPred {
+func (f *mixField) predict(fine *bitChance, clIdx, bIdx, yIdx, mixSel int) mixPred {
 	st := [zeroMixModels]int32{
 		stretchTab[ANS_M-fine.p],
 		stretchTab[ANS_M-f.coarse[bIdx].p],
 		stretchTab[ANS_M-f.global.p],
 		stretchTab[ANS_M-f.yctx[yIdx].p],
+		stretchTab[ANS_M-f.cluster[clIdx].p],
 	}
 	w := &f.mix[mixSel].w
 	var dot int32
@@ -467,7 +476,7 @@ func (f *mixField) predict(fine *bitChance, bIdx, yIdx, mixSel int) mixPred {
 	} else if f0 > ANS_M-1 {
 		f0 = ANS_M - 1
 	}
-	return mixPred{f0: f0, pr1: pr1, st: st, fine: fine, field: f, mixSel: mixSel, bIdx: bIdx, yIdx: yIdx}
+	return mixPred{f0: f0, pr1: pr1, st: st, fine: fine, field: f, mixSel: mixSel, bIdx: bIdx, yIdx: yIdx, clIdx: clIdx}
 }
 
 func (mp *mixPred) update(bit uint32) {
@@ -475,6 +484,7 @@ func (mp *mixPred) update(bit uint32) {
 	mp.field.coarse[mp.bIdx].update(bit, zeroLimit, zeroDelta)
 	mp.field.global.update(bit, zeroLimit, zeroDelta)
 	mp.field.yctx[mp.yIdx].update(bit, zeroLimit, zeroDelta)
+	mp.field.cluster[mp.clIdx].update(bit, zeroLimit, zeroDelta)
 	err := ((int32(bit) << 12) - mp.pr1) * mixLR
 	w := &mp.field.mix[mp.mixSel].w
 	for i := 0; i < zeroMixModels; i++ {
@@ -590,7 +600,7 @@ func forEachAnvilSection(sectionCount int, visit func(segmentIndex, sectionIdx i
 // EncodeSection3DAnvil encodes a section with the AnvilPacker-style rank codec.
 // model persists across the region. Constant (K==1) sections are emitted as a
 // shared DataType-10 bare palette ref (handled here so they never touch model).
-func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
+func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, reconstructedRegion []uint16, matchGrid []uint8, predSeen *[65536]bool, predCounts *[65536]int, predValToLocal *[65536]uint16, model *anvilModel) Snapshot {
 	var unique []uint16
 	for _, v := range blocks {
 		if !predSeen[v] {
@@ -640,74 +650,38 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
-			if baseX > 0 && ry > 1 && rz > 0 {
-				for x := 0; x < 16; x += 4 {
-					idx := rowBase + x
-					if px := x + anvilPfDist; px < 16 {
-						pidx := rowBase + px
-						model.prefetchCtx(
-							reconstructedRegion[pidx-1],
-							reconstructedRegion[pidx-262144],
-							reconstructedRegion[pidx-512],
-							reconstructedRegion[pidx-524288])
-					}
-					sym := blocks[sectionBase+x]
-					model.codeVoxelEnc(e,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, sym, predValToLocal[sym])
-
-					idx++
-					sym = blocks[sectionBase+x+1]
-					model.codeVoxelEnc(e,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, sym, predValToLocal[sym])
-
-					idx++
-					sym = blocks[sectionBase+x+2]
-					model.codeVoxelEnc(e,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, sym, predValToLocal[sym])
-
-					idx++
-					sym = blocks[sectionBase+x+3]
-					model.codeVoxelEnc(e,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, sym, predValToLocal[sym])
-				}
-				continue
-			}
+			interior := baseX > 0 && ry > 1 && rz > 0
 			for x := range 16 {
 				idx := rowBase + x
-				w := uint16(0)
-				if baseX+x > 0 {
+				var w, d, n, d2 uint16
+				var clIdx int
+				if interior {
 					w = reconstructedRegion[idx-1]
-				}
-				d := uint16(0)
-				if ry > 0 {
 					d = reconstructedRegion[idx-262144]
-				}
-				n := uint16(0)
-				if rz > 0 {
 					n = reconstructedRegion[idx-512]
-				}
-				d2 := uint16(0)
-				if ry > 1 {
 					d2 = reconstructedRegion[idx-524288]
+					clIdx = int(matchGrid[idx-1]) | int(matchGrid[idx-512])<<1 | int(matchGrid[idx-262144])<<2
+				} else {
+					if baseX+x > 0 {
+						w = reconstructedRegion[idx-1]
+						clIdx |= int(matchGrid[idx-1])
+					}
+					if ry > 0 {
+						d = reconstructedRegion[idx-262144]
+						clIdx |= int(matchGrid[idx-262144]) << 2
+					}
+					if rz > 0 {
+						n = reconstructedRegion[idx-512]
+						clIdx |= int(matchGrid[idx-512]) << 1
+					}
+					if ry > 1 {
+						d2 = reconstructedRegion[idx-524288]
+					}
 				}
 				sym := blocks[sectionBase+x]
-				model.codeVoxelEnc(e, w, d, n, d2, ry, sym, predValToLocal[sym])
+				if model.codeVoxelEnc(e, w, d, n, d2, ry, clIdx, sym, predValToLocal[sym]) {
+					matchGrid[idx] = 1
+				}
 			}
 		}
 	}
@@ -763,7 +737,9 @@ func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16) {
 
 // codeVoxelEnc codes one voxel's symbol and evolves the model. localSym is the
 // symbol's index in the current section palette (for the region-first literal).
-func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry int, sym, localSym uint16) {
+// codeVoxelEnc returns whether the voxel matched its context's rank-0 symbol
+// (used by the caller to update the neighbour match-status grid).
+func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int, sym, localSym uint16) bool {
 	ctx := anvilCtx(w, d, n, d2)
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
@@ -773,44 +749,44 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry int, sym, 
 	if nSyms > 0 {
 		agr := anvilAgr(w, d, n)
 		bIdx, yIdx, mixSel := mixIndices(agr, nSyms, ry)
-		zp := m.zeroField.predict(&m.zeroCtx[ctx], bIdx, yIdx, mixSel)
+		zp := m.zeroField.predict(&m.zeroCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 		if m.ctxSym0[ctx] == sym {
 			e.bitP(zp.f0, 0)
 			zp.update(0)
 			m.bumpCtx(ctx, 0)
-			return
+			return true
 		}
 		e.bitP(zp.f0, 1)
 		zp.update(1)
 		if nSyms > 1 {
-			op := m.oneField.predict(&m.oneCtx[ctx], bIdx, yIdx, mixSel)
+			op := m.oneField.predict(&m.oneCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if syms[1] == sym {
 				e.bitP(op.f0, 0)
 				op.update(0)
 				m.bumpCtx(ctx, 1)
-				return
+				return false
 			}
 			e.bitP(op.f0, 1)
 			op.update(1)
 		}
 		if nSyms > 2 {
-			tp := m.twoField.predict(&m.twoCtx[ctx], bIdx, yIdx, mixSel)
+			tp := m.twoField.predict(&m.twoCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if syms[2] == sym {
 				e.bitP(tp.f0, 0)
 				tp.update(0)
 				m.bumpCtx(ctx, 2)
-				return
+				return false
 			}
 			e.bitP(tp.f0, 1)
 			tp.update(1)
 		}
 		if nSyms > 3 {
-			hp := m.threeField.predict(&m.threeCtx[ctx], bIdx, yIdx, mixSel)
+			hp := m.threeField.predict(&m.threeCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if syms[3] == sym {
 				e.bitP(hp.f0, 0)
 				hp.update(0)
 				m.bumpCtx(ctx, 3)
-				return
+				return false
 			}
 			e.bitP(hp.f0, 1)
 			hp.update(1)
@@ -832,7 +808,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry int, sym, 
 		} else {
 			e.encodeInt(rnz, uint32(r-4))
 			m.bumpCtx(ctx, r)
-			return
+			return false
 		}
 	}
 
@@ -849,6 +825,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry int, sym, 
 		m.gFreq = append(m.gFreq, 1)
 	}
 	m.insertCtx(ctx, sym)
+	return false
 }
 
 // insertCtx appends sym (freq 1) to a context list. If the list is full, replace
@@ -893,7 +870,7 @@ func (m *anvilModel) insertCtx(ctx uint32, sym uint16) {
 
 // DecodeSection3DAnvil decodes a DataType-11 anvil section. palette is the
 // section palette; the model persists across the region (mirrors the encoder).
-func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, model *anvilModel) ([]uint16, error) {
+func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, reconstructedRegion []uint16, matchGrid []uint8, model *anvilModel) ([]uint16, error) {
 	if len(snap.PackedData) == 0 {
 		return nil, errors.New("empty PackedData for anvil section")
 	}
@@ -918,93 +895,50 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 			rz := baseZ + z
 			rowBase := ry*262144 + rz*512 + baseX
 			sectionBase := y*256 + z*16
-			if baseX > 0 && ry > 1 && rz > 0 {
-				for x := 0; x < 16; x += 4 {
-					idx := rowBase + x
-					sym, derr := model.codeVoxelDec(d,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, palette)
-					if derr != nil {
-						return nil, derr
-					}
-					res[sectionBase+x] = sym
-					reconstructedRegion[idx] = sym
-
-					idx++
-					sym, derr = model.codeVoxelDec(d,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, palette)
-					if derr != nil {
-						return nil, derr
-					}
-					res[sectionBase+x+1] = sym
-					reconstructedRegion[idx] = sym
-
-					idx++
-					sym, derr = model.codeVoxelDec(d,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, palette)
-					if derr != nil {
-						return nil, derr
-					}
-					res[sectionBase+x+2] = sym
-					reconstructedRegion[idx] = sym
-
-					idx++
-					sym, derr = model.codeVoxelDec(d,
-						reconstructedRegion[idx-1],
-						reconstructedRegion[idx-262144],
-						reconstructedRegion[idx-512],
-						reconstructedRegion[idx-524288],
-						ry, palette)
-					if derr != nil {
-						return nil, derr
-					}
-					res[sectionBase+x+3] = sym
-					reconstructedRegion[idx] = sym
-				}
-				continue
-			}
+			interior := baseX > 0 && ry > 1 && rz > 0
 			for x := range 16 {
 				idx := rowBase + x
-				w := uint16(0)
-				if baseX+x > 0 {
+				var w, dn, nn, d2 uint16
+				var clIdx int
+				if interior {
 					w = reconstructedRegion[idx-1]
-				}
-				dn := uint16(0)
-				if ry > 0 {
 					dn = reconstructedRegion[idx-262144]
-				}
-				nn := uint16(0)
-				if rz > 0 {
 					nn = reconstructedRegion[idx-512]
-				}
-				d2 := uint16(0)
-				if ry > 1 {
 					d2 = reconstructedRegion[idx-524288]
+					clIdx = int(matchGrid[idx-1]) | int(matchGrid[idx-512])<<1 | int(matchGrid[idx-262144])<<2
+				} else {
+					if baseX+x > 0 {
+						w = reconstructedRegion[idx-1]
+						clIdx |= int(matchGrid[idx-1])
+					}
+					if ry > 0 {
+						dn = reconstructedRegion[idx-262144]
+						clIdx |= int(matchGrid[idx-262144]) << 2
+					}
+					if rz > 0 {
+						nn = reconstructedRegion[idx-512]
+						clIdx |= int(matchGrid[idx-512]) << 1
+					}
+					if ry > 1 {
+						d2 = reconstructedRegion[idx-524288]
+					}
 				}
-				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, ry, palette)
+				sym, matched, derr := model.codeVoxelDec(d, w, dn, nn, d2, ry, clIdx, palette)
 				if derr != nil {
 					return nil, derr
 				}
 				res[sectionBase+x] = sym
 				reconstructedRegion[idx] = sym
+				if matched {
+					matchGrid[idx] = 1
+				}
 			}
 		}
 	}
 	return res, nil
 }
 
-func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry int, palette []uint16) (uint16, error) {
+func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry, clIdx int, palette []uint16) (uint16, bool, error) {
 	ctx := anvilCtx(w, dd, n, d2)
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
@@ -1012,41 +946,41 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry int, pale
 	if nSyms > 0 {
 		agr := anvilAgr(w, dd, n)
 		bIdx, yIdx, mixSel := mixIndices(agr, nSyms, ry)
-		zp := m.zeroField.predict(&m.zeroCtx[ctx], bIdx, yIdx, mixSel)
+		zp := m.zeroField.predict(&m.zeroCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 		if d.bitP(zp.f0) == 0 {
 			zp.update(0)
 			sym := m.ctxSym0[ctx]
 			m.bumpCtx(ctx, 0)
-			return sym, nil
+			return sym, true, nil
 		}
 		zp.update(1)
 		if nSyms > 1 {
-			op := m.oneField.predict(&m.oneCtx[ctx], bIdx, yIdx, mixSel)
+			op := m.oneField.predict(&m.oneCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if d.bitP(op.f0) == 0 {
 				op.update(0)
 				sym := syms[1]
 				m.bumpCtx(ctx, 1)
-				return sym, nil
+				return sym, false, nil
 			}
 			op.update(1)
 		}
 		if nSyms > 2 {
-			tp := m.twoField.predict(&m.twoCtx[ctx], bIdx, yIdx, mixSel)
+			tp := m.twoField.predict(&m.twoCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if d.bitP(tp.f0) == 0 {
 				tp.update(0)
 				sym := syms[2]
 				m.bumpCtx(ctx, 2)
-				return sym, nil
+				return sym, false, nil
 			}
 			tp.update(1)
 		}
 		if nSyms > 3 {
-			hp := m.threeField.predict(&m.threeCtx[ctx], bIdx, yIdx, mixSel)
+			hp := m.threeField.predict(&m.threeCtx[ctx], clIdx, bIdx, yIdx, mixSel)
 			if d.bitP(hp.f0) == 0 {
 				hp.update(0)
 				sym := syms[3]
 				m.bumpCtx(ctx, 3)
-				return sym, nil
+				return sym, false, nil
 			}
 			hp.update(1)
 		}
@@ -1059,7 +993,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry int, pale
 			r := int(q) + 4
 			sym := syms[r]
 			m.bumpCtx(ctx, r)
-			return sym, nil
+			return sym, false, nil
 		}
 		// q == len-4: escape to the global list.
 	}
@@ -1074,7 +1008,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry int, pale
 		// Region-first literal: a local palette index.
 		lit := d.decodeInt(m.litNz)
 		if int(lit) >= len(palette) {
-			return 0, fmt.Errorf("anvil literal index %d out of palette range %d", lit, len(palette))
+			return 0, false, fmt.Errorf("anvil literal index %d out of palette range %d", lit, len(palette))
 		}
 		sym = palette[lit]
 		m.gPos[sym] = int32(len(m.gList))
@@ -1082,7 +1016,7 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry int, pale
 		m.gFreq = append(m.gFreq, 1)
 	}
 	m.insertCtx(ctx, sym)
-	return sym, nil
+	return sym, false, nil
 }
 
 func packBytesToUint64(b []byte) []uint64 {

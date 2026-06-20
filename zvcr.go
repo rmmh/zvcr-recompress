@@ -781,6 +781,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 
 		height := sectionCount * 16
 		reconstructedRegion := make([]uint16, 512*height*512)
+		matchGrid := make([]uint8, 512*height*512)
 
 		var predSeen [65536]bool
 		var predCounts [65536]int
@@ -806,12 +807,12 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 			var snap Snapshot
 			if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, cx, cz, sectionIdx) {
 				if emptyAirSnap == nil {
-					s := EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+					s := EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, matchGrid, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 					emptyAirSnap = &s
 				}
 				snap = *emptyAirSnap
 			} else {
-				snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+				snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, matchGrid, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 			}
 			allDeltaSections[segmentIndex][sectionIdx] = []Snapshot{snap}
 		})
@@ -1075,6 +1076,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 	if unpackVersion >= 9 || zr.LoadedVersion >= 9 {
 		height := sectionCount * 16
 		reconstructedRegion := make([]uint16, 512*height*512)
+		matchGrid := make([]uint8, 512*height*512)
 
 		anvilMdl := acquireAnvilModel()
 
@@ -1108,7 +1110,7 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 			var unpacked []uint16
 			var err error
 			if snap.DataType == 11 {
-				unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, anvilMdl)
+				unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, matchGrid, anvilMdl)
 			} else if snap.DataType == 10 {
 				palette := paletteAtoms(zr.PaletteTable[snap.PaletteIndex])
 				val := uint16(0)
