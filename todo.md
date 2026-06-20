@@ -508,9 +508,21 @@ richer context. Roughly in expected-value order:
         18-bit): 0.4523 -> 0.4522, noise-level. Spatially adjacent to W/D/N so it
         carries the same info on locally-smooth terrain; also cost the 4-wide unroll
         and a 256K-entry array. Not worth it.
-      Still open: apply the same mixing to the rank-1/2/3 bits (`oneCtx`/`twoCtx`/
-      `threeCtx`); add a genuinely independent model (palette composition, biome,
-      light); richer mixer-selection context (currently list-length only).
+      **Follow-ups landed after the initial 4-model mix:**
+      - *mixer selection by agr x list-length* (was list-length only): 0.4519 ->
+        0.4507. The optimal fine/coarse/Y/global weighting differs sharply by
+        agreement level. Finer length regime (32 buckets): 0.4507 -> 0.4505.
+      - *generalized the mixer into a reusable `mixField`* and applied it to the
+        rank-1 bit (0.4505 -> 0.4495), then rank-2/3 (0.4495 -> **0.4492**).
+      **More dead ends (reverted):**
+      - *coarse same-neighbour hash* as a 5th model (16-bit hash of the same
+        W/D/N/D2): 0.4492 -> 0.4493. Redundant with the fine 22-bit hash; the
+        mixer extracts no independent info from a coarser view of identical inputs.
+      - *anvilCtxBits 22 -> 23*: 43 bytes, neutral, doubles memory. Keep 22.
+      - *mixLR sweep* (4/6/8/10): 6 stays best.
+      Still open: a genuinely *independent* 5th model — clusterCtx (were the 3
+      causal neighbours themselves rank-0 matches, cf. legacy M6 ~0.2%, needs a
+      per-voxel match-status grid); biome/palette-composition; richer mixer gate.
 - [ ] **(AN8) Retire `3dpred.go` once anvil is comfortably ahead.** Legacy is kept
       only for comparison (`-legacy-pred`); when the gap is decisive, drop it (and
       the residual-profile / mode machinery) to shrink the codebase.
