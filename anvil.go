@@ -258,9 +258,16 @@ func paletteAtoms(e PaletteEntry) []uint16 {
 	return e.Atoms
 }
 
-func anvilCtx(w, d, n, d2 uint16) uint32 {
+func anvilCtx(w, d, n, d2 uint16, yb uint32) uint32 {
 	key := uint64(w) | uint64(d)<<16 | uint64(n)<<32 | uint64(d2)<<48
+	key ^= uint64(yb) * 0x2545F4914F6CDD1D
 	return uint32((key * 0x9E3779B97F4A7C15) >> (64 - anvilCtxBits))
+}
+
+// anvilYBand maps a world-Y to a coarse depth band folded into the context hash,
+// so per-context symbol lists specialize by depth (strata).
+func anvilYBand(ry int) uint32 {
+	return uint32(ry >> 6)
 }
 
 func anvilAgr(w, d, n uint16) int {
@@ -799,8 +806,8 @@ const anvilPfDist = 8
 // known ahead of coding it. This does not work on decode (the W neighbor is the
 // value being decoded). The prefetched address is only a hint, so a context
 // derived from an out-of-section neighbor read is harmless.
-func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16) {
-	ctx := anvilCtx(w, d, n, d2)
+func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16, yb uint32) {
+	ctx := anvilCtx(w, d, n, d2, yb)
 	prefetchT0(unsafe.Pointer(&m.ctxSyms[ctx]))
 }
 
@@ -809,7 +816,7 @@ func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16) {
 // codeVoxelEnc returns whether the voxel matched its context's rank-0 symbol
 // (used by the caller to update the neighbour match-status grid).
 func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry, clIdx int, sym, localSym uint16) bool {
-	ctx := anvilCtx(w, d, n, d2)
+	ctx := anvilCtx(w, d, n, d2, anvilYBand(ry))
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
 
@@ -1008,7 +1015,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 }
 
 func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry, clIdx int, palette []uint16) (uint16, bool, error) {
-	ctx := anvilCtx(w, dd, n, d2)
+	ctx := anvilCtx(w, dd, n, d2, anvilYBand(ry))
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
 
