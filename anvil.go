@@ -429,7 +429,8 @@ const apmCtxCount = zeroMixSets // APM context = same agr x len-regime selector
 // estimator is supplied at predict time so the big anvilCtxCount arrays
 // (zeroCtx/oneCtx) stay separate and touched-reset.
 type mixField struct {
-	sse     apm          // secondary estimation over the mixed probability
+	sse     apm          // secondary estimation, context = agr x len regime
+	sse2    apm          // secondary estimation, context = neighbour match-cluster
 	coarse  []bitChance  // agr x len
 	yctx    []bitChance  // world-Y
 	cluster [8]bitChance // 3-bit pattern of W/N/D-neighbour rank-0 match status
@@ -440,6 +441,7 @@ type mixField struct {
 func newMixField() mixField {
 	var f mixField
 	f.sse = newAPM(apmCtxCount)
+	f.sse2 = newAPM(8)
 	f.coarse = make([]bitChance, 3*anvilLenBuckets)
 	for i := range f.coarse {
 		f.coarse[i] = newBitChance()
@@ -460,6 +462,7 @@ func newMixField() mixField {
 
 func (f *mixField) reset() {
 	f.sse = newAPM(apmCtxCount)
+	f.sse2 = newAPM(8)
 	for i := range f.coarse {
 		f.coarse[i] = newBitChance()
 	}
@@ -486,8 +489,9 @@ type mixPred struct {
 	mixSel int
 	bIdx   int
 	yIdx   int
-	clIdx  int
-	apmIdx int
+	clIdx   int
+	apmIdx  int
+	apmIdx2 int
 }
 
 // mixIndices computes the shared coarse/Y/mixer-selection indices for a voxel.
@@ -525,14 +529,15 @@ func (f *mixField) predict(fine *bitChance, clIdx, bIdx, yIdx, mixSel int) mixPr
 	// learned per-(agr x len) calibration map. Mix the refined estimate with the
 	// raw mixer output (3:1) for stability, as in lpaq.
 	ref, apmIdx := f.sse.refine(pr1, mixSel)
-	pf := (pr1 + 3*ref) >> 2
+	ref2, apmIdx2 := f.sse2.refine(pr1, clIdx)
+	pf := (pr1 + ref + 2*ref2) >> 2
 	f0 := uint32(ANS_M - pf)
 	if f0 < 1 {
 		f0 = 1
 	} else if f0 > ANS_M-1 {
 		f0 = ANS_M - 1
 	}
-	return mixPred{f0: f0, pr1: pr1, st: st, fine: fine, field: f, mixSel: mixSel, bIdx: bIdx, yIdx: yIdx, clIdx: clIdx, apmIdx: apmIdx}
+	return mixPred{f0: f0, pr1: pr1, st: st, fine: fine, field: f, mixSel: mixSel, bIdx: bIdx, yIdx: yIdx, clIdx: clIdx, apmIdx: apmIdx, apmIdx2: apmIdx2}
 }
 
 func (mp *mixPred) update(bit uint32) {
@@ -542,6 +547,7 @@ func (mp *mixPred) update(bit uint32) {
 	mp.field.yctx[mp.yIdx].update(bit, zeroLimit, zeroDelta)
 	mp.field.cluster[mp.clIdx].update(bit, zeroLimit, zeroDelta)
 	mp.field.sse.update(mp.apmIdx, bit)
+	mp.field.sse2.update(mp.apmIdx2, bit)
 	err := ((int32(bit) << 12) - mp.pr1) * mixLR
 	w := &mp.field.mix[mp.mixSel].w
 	for i := 0; i < zeroMixModels; i++ {
