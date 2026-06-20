@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 )
 
@@ -23,10 +24,80 @@ import (
 const (
 	palModeRaw   = 0
 	palModeRANS0 = 1
+	palModeRANS1 = 2 // order-1 adaptive atom coding (rank conditioned on prev rank)
 	// Leave headroom below ANS_M for the +1 frequency floors NormalizeCounts
 	// applies to every active symbol.
 	palMaxAlphabet = 4000
 )
+
+// palO1Ctx is the number of order-1 atom contexts: the previous atom's dictionary
+// rank, capped (most atoms are low-rank, so high ranks share the last context),
+// plus one "entry start" context.
+const palO1Ctx = 128
+
+func palCtxOf(rank int) int {
+	if rank >= palO1Ctx {
+		return palO1Ctx - 1
+	}
+	return rank
+}
+
+// encodeAtomsOrder1 codes every entry's atoms (as dictionary ranks) with an
+// adaptive order-1 FLIF integer coder: the rank is coded by an nzCoder selected
+// by the previous atom's (bucketed) rank, reset to a "start" context per entry.
+// No frequency table is shipped; the decoder learns identical stats in lockstep.
+func encodeAtomsOrder1(entryAtoms [][]uint16, valToRank map[uint16]uint16) []byte {
+	coders := make([]*nzCoder, palO1Ctx+1)
+	for i := range coders {
+		coders[i] = newNzCoder()
+	}
+	e := &anvilEnc{}
+	for _, atoms := range entryAtoms {
+		prev := palO1Ctx // entry-start context
+		for _, a := range atoms {
+			rank := valToRank[a]
+			e.encodeInt(coders[prev], uint32(rank))
+			prev = palCtxOf(int(rank))
+		}
+	}
+	enc := NewRANSEncoder()
+	for i := len(e.recs) - 1; i >= 0; i-- {
+		r := e.recs[i]
+		if r.bit == 0 {
+			enc.EncodeSymbol(0, r.f0)
+		} else {
+			enc.EncodeSymbol(r.f0, ANS_M-r.f0)
+		}
+	}
+	return enc.Flush()
+}
+
+func decodeAtomsOrder1(atomBytes []byte, lengths []int, dict []uint16) ([][]uint16, error) {
+	dec, err := NewRANSDecoder(atomBytes)
+	if err != nil {
+		return nil, err
+	}
+	d := &anvilDec{dec: dec}
+	coders := make([]*nzCoder, palO1Ctx+1)
+	for i := range coders {
+		coders[i] = newNzCoder()
+	}
+	out := make([][]uint16, len(lengths))
+	for i, n := range lengths {
+		atoms := make([]uint16, n)
+		prev := palO1Ctx
+		for j := 0; j < n; j++ {
+			rank := d.decodeInt(coders[prev])
+			if int(rank) >= len(dict) {
+				return nil, fmt.Errorf("palette order-1 rank %d out of dict range %d", rank, len(dict))
+			}
+			atoms[j] = dict[rank]
+			prev = palCtxOf(int(rank))
+		}
+		out[i] = atoms
+	}
+	return out, nil
+}
 
 // encodePaletteTable serializes the palette table into buf (numEntries already
 // excluded — written here). Used for version >= 9.
@@ -54,7 +125,7 @@ func encodePaletteTable(buf *bytes.Buffer, table []PaletteEntry) {
 		return
 	}
 
-	buf.WriteByte(palModeRANS0)
+	buf.WriteByte(palModeRANS1)
 
 	// Atom dictionary, ranked by descending frequency (then value for
 	// determinism). dict[rank] = atom value; valToRank inverts it.
@@ -74,17 +145,13 @@ func encodePaletteTable(buf *bytes.Buffer, table []PaletteEntry) {
 	})
 	dictSize := len(acs)
 	valToRank := make(map[uint16]uint16, dictSize)
-	atomCounts := make([]uint32, dictSize)
 	binary.LittleEndian.PutUint16(u32[:2], uint16(dictSize))
 	buf.Write(u32[:2])
 	for rank, x := range acs {
 		valToRank[x.a] = uint16(rank)
-		atomCounts[rank] = uint32(x.c)
 		binary.LittleEndian.PutUint16(u32[:2], x.a)
 		buf.Write(u32[:2])
 	}
-	atomFreqs := NormalizeCounts(atomCounts)
-	writeFreqs(buf, atomFreqs)
 
 	// Length alphabet (sorted distinct lengths), with frequencies.
 	lenVals := make([]uint16, 0, len(lenSet))
@@ -117,17 +184,8 @@ func encodePaletteTable(buf *bytes.Buffer, table []PaletteEntry) {
 	}
 	writeBlock(buf, lenc.Flush())
 
-	// Atom stream: flatten atoms in entry order, encode in reverse.
-	atomCum := BuildCumFreqs(atomFreqs)
-	aenc := NewRANSEncoder()
-	for i := len(entryAtoms) - 1; i >= 0; i-- {
-		atoms := entryAtoms[i]
-		for j := len(atoms) - 1; j >= 0; j-- {
-			rank := valToRank[atoms[j]]
-			aenc.EncodeSymbol(atomCum[rank], atomFreqs[rank])
-		}
-	}
-	writeBlock(buf, aenc.Flush())
+	// Atom stream: adaptive order-1 over dictionary ranks (no table shipped).
+	writeBlock(buf, encodeAtomsOrder1(entryAtoms, valToRank))
 }
 
 // decodePaletteTable reads a palette table written by encodePaletteTable.
@@ -137,7 +195,7 @@ func decodePaletteTable(r *reader) ([]PaletteEntry, error) {
 	if mode == palModeRaw {
 		return readPaletteRaw(r, numEntries), nil
 	}
-	if mode != palModeRANS0 {
+	if mode != palModeRANS0 && mode != palModeRANS1 {
 		return nil, errors.New("unknown palette mode")
 	}
 
@@ -146,9 +204,14 @@ func decodePaletteTable(r *reader) ([]PaletteEntry, error) {
 	for i := range dict {
 		dict[i] = r.readUint16()
 	}
-	atomFreqs := readFreqs(r, dictSize)
-	atomCum := BuildCumFreqs(atomFreqs)
-	atomSlot := buildSlotTable(atomCum)
+	var atomCum []uint32
+	var atomSlot []uint16
+	var atomFreqs []uint32
+	if mode == palModeRANS0 {
+		atomFreqs = readFreqs(r, dictSize)
+		atomCum = BuildCumFreqs(atomFreqs)
+		atomSlot = buildSlotTable(atomCum)
+	}
 
 	numLens := int(r.readUint16())
 	lenVals := make([]uint16, numLens)
@@ -176,20 +239,35 @@ func decodePaletteTable(r *reader) ([]PaletteEntry, error) {
 	}
 
 	// Decode atoms (forward).
-	adec, err := NewRANSDecoder(atomBytes)
-	if err != nil {
-		return nil, err
+	var entryAtoms [][]uint16
+	if mode == palModeRANS1 {
+		entryAtoms, err = decodeAtomsOrder1(atomBytes, lengths, dict)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		adec, derr := NewRANSDecoder(atomBytes)
+		if derr != nil {
+			return nil, derr
+		}
+		entryAtoms = make([][]uint16, numEntries)
+		for i := range numEntries {
+			n := lengths[i]
+			atoms := make([]uint16, n)
+			for j := range n {
+				slot := adec.GetCurrentFreq()
+				rank := atomSlot[slot]
+				adec.Advance(atomCum[rank], atomFreqs[rank])
+				atoms[j] = dict[rank]
+			}
+			entryAtoms[i] = atoms
+		}
 	}
+
 	table := make([]PaletteEntry, numEntries)
 	for i := range numEntries {
-		n := lengths[i]
-		atoms := make([]uint16, n)
-		for j := range n {
-			slot := adec.GetCurrentFreq()
-			rank := atomSlot[slot]
-			adec.Advance(atomCum[rank], atomFreqs[rank])
-			atoms[j] = dict[rank]
-		}
+		atoms := entryAtoms[i]
+		n := len(atoms)
 		entry := PaletteEntry{Length: uint16(n), Atoms: atoms}
 		if n > 256 {
 			raw := make([]byte, n*2)
