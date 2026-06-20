@@ -7,6 +7,28 @@ import (
 	"sort"
 )
 
+// mcSinTable is Minecraft's 65536-entry sine lookup table (Mth.SIN).
+// Index i holds float32(math.Sin(float64(i) / 10430.378350470453)).
+var mcSinTable [65536]float32
+
+func init() {
+	const scale = 10430.378350470453
+	for i := range mcSinTable {
+		mcSinTable[i] = float32(math.Sin(float64(i) / scale))
+	}
+}
+
+// mcSin replicates Mth.sin: table lookup with 65536-entry quantization.
+func mcSin(x float64) float32 {
+	return mcSinTable[int(int64(x*10430.378350470453))&65535]
+}
+
+// mcOreSin computes the sin term in the ore radius formula the way MC does:
+// Mth.sin((double)(3.1415927F * step)). The float32 cast of Pi matters.
+func mcOreSin(t float64) float64 {
+	return float64(mcSin(float64(float32(math.Pi) * float32(t))))
+}
+
 // OreType describes a configured ore feature for shape generation and encoding.
 type OreType struct {
 	Name string
@@ -145,7 +167,7 @@ func GenerateOreBlob(ot OreType, originX, originY, originZ int, rng *rand.Rand) 
 		n := rng.Float64()
 		noise[i] = n
 		rr := n * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
+		r := ((mcOreSin(t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{cx, cy, cz, r}
 	}
 
@@ -497,7 +519,7 @@ func generateBlobFromParams(size int, dir float64, yOff0, yOff1 int, uniformNois
 		cy := lerp(t, y0, y1)
 		cz := lerp(t, z0, z1)
 		rr := uniformNoise * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
+		r := ((mcOreSin(t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{cx, cy, cz, r}
 	}
 
@@ -735,7 +757,7 @@ func FitOreBlob(voxels [][3]int, size int) FittedOreParams {
 
 	for i := range size {
 		t := float64(i) / float64(size)
-		sinTerm := math.Sin(math.Pi*t) + 1.0
+		sinTerm := mcOreSin(t) + 1.0
 
 		// Observed radius ≈ max(perpDist, yDist) + 0.5 (voxel center offset).
 		// The sphere test is dist < r with dist measured from voxel center,
@@ -888,7 +910,7 @@ func estimateOreNoiseForFrame(voxels [][3]int, size int, p FittedOreParams) []fl
 	noise := make([]float64, size)
 	for i := range noise {
 		t := float64(i) / float64(size)
-		sinTerm := math.Sin(math.Pi*t) + 1.0
+		sinTerm := mcOreSin(t) + 1.0
 		r := binMax[i] + 1e-6
 		if binCounts[i] == 0 {
 			r = 0.5
@@ -920,7 +942,7 @@ func estimateOreSafeMaxNoiseForFrameScorer(size int, p FittedOreParams, scorer *
 	noise := make([]float64, size)
 	for i, c := range oreSphereCenters(p, size) {
 		t := float64(i) / float64(size)
-		sinTerm := math.Sin(math.Pi*t) + 1.0
+		sinTerm := mcOreSin(t) + 1.0
 		maxRadius := (sinTerm*float64(size)/16.0 + 1.0) / 2.0
 		safeRadius2 := maxRadius * maxRadius
 		for x := minX; x <= maxX; x++ {
@@ -1211,7 +1233,7 @@ func (s *oreFitScorer) score(p FittedOreParams) float64 {
 	for i, c := range centers {
 		t := float64(i) / float64(size)
 		rr := p.Noise[i] * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
+		r := ((mcOreSin(t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{c[0], c[1], c[2], r}
 	}
 
@@ -1378,7 +1400,7 @@ func RenderFittedBlob(p FittedOreParams, size int) [][3]int {
 		cy := lerp(t, y0, y1)
 		cz := lerp(t, z0, z1)
 		rr := p.Noise[i] * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
+		r := ((mcOreSin(t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{cx, cy, cz, r}
 	}
 
@@ -1545,7 +1567,7 @@ func generateExactBlob(size int, dir float64, yOff0, yOff1 int, noise []float64)
 	for i := range size {
 		t := float64(i) / float64(size)
 		rr := noise[i] * float64(size) / 16.0
-		r := ((math.Sin(math.Pi*t)+1.0)*rr + 1.0) / 2.0
+		r := ((mcOreSin(t)+1.0)*rr + 1.0) / 2.0
 		spheres[i] = sphere{
 			lerp(t, x0, x1),
 			lerp(t, y0, y1),
