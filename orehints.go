@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	oreHintModeNone  = 0
-	oreHintModeParam = 3
+	oreHintModeNone    = 0
+	oreHintModeParam   = 3
+	oreHintModeCatalog = 4
 
 	oreParamDirBits    = 6
 	oreParamNoiseBits  = 4
@@ -67,15 +68,15 @@ type oreParamRecord struct {
 	Noise        []uint8
 }
 
-func buildOreHints(zr *ZVRegion, blocks *[1024][][]uint16, sectionCount int) ([1024][][]uint16, []oreParamRecord) {
+func buildOreHints(zr *ZVRegion, blocks *[1024][][]uint16, sectionCount int) ([1024][][]uint16, []oreParamRecord, []oreCatRecord) {
 	var seed [1024][][]uint16
-	// Parametric ore recovery is opt-in (-oresize); ordinary runs skip it entirely.
-	if !oreParamEnabled {
-		return seed, nil
+	// Both ore paths are opt-in (-oresize / -orecat); ordinary runs skip entirely.
+	if !oreParamEnabled && !oreCatEnabled {
+		return seed, nil, nil
 	}
 	bc := getBlockClass(zr.ProtocolVersion)
 	if bc.oreFeatureSize == nil {
-		return seed, nil
+		return seed, nil, nil
 	}
 	for seg := range 1024 {
 		if zr.Segments[seg].HasSegment == 0 {
@@ -98,22 +99,28 @@ func buildOreHints(zr *ZVRegion, blocks *[1024][][]uint16, sectionCount int) ([1
 		}
 	}
 
-	records := fitOreParamRecords(&seed, bc, sectionCount)
-	hints := renderOreParamRecords(records, sectionCount)
-	return hints, records
-}
-
-func encodeOreHints(buf *bytes.Buffer, records []oreParamRecord) {
-	var payload bytes.Buffer
-	if len(records) == 0 {
-		payload.WriteByte(oreHintModeNone)
-		writeBlock(buf, payload.Bytes())
-		return
+	if oreCatEnabled {
+		cat := matchCatalogRecords(&seed, bc, sectionCount)
+		return renderOreCatRecords(cat, sectionCount), nil, cat
 	}
 
-	payload.WriteByte(oreHintModeParam)
-	raw := marshalOreParamRecords(records)
-	writeRANSByteBlock(&payload, raw)
+	records := fitOreParamRecords(&seed, bc, sectionCount)
+	hints := renderOreParamRecords(records, sectionCount)
+	return hints, records, nil
+}
+
+func encodeOreHints(buf *bytes.Buffer, records []oreParamRecord, catRecords []oreCatRecord) {
+	var payload bytes.Buffer
+	switch {
+	case len(catRecords) > 0:
+		payload.WriteByte(oreHintModeCatalog)
+		writeBlock(&payload, marshalOreCatRecords(catRecords))
+	case len(records) > 0:
+		payload.WriteByte(oreHintModeParam)
+		writeRANSByteBlock(&payload, marshalOreParamRecords(records))
+	default:
+		payload.WriteByte(oreHintModeNone)
+	}
 	writeBlock(buf, payload.Bytes())
 }
 
@@ -128,16 +135,20 @@ func decodeOreHints(r *reader, sectionCount int, bc *blockClass) ([1024][][]uint
 	if mode == oreHintModeNone {
 		return hints, nil, nil
 	}
+	var oreFeatureSize []int
+	if bc != nil {
+		oreFeatureSize = bc.oreFeatureSize
+	}
+	if mode == oreHintModeCatalog {
+		cat := unmarshalOreCatRecords(readBlock(rr), oreFeatureSize)
+		return renderOreCatRecords(cat, sectionCount), nil, nil
+	}
 	if mode != oreHintModeParam {
 		return hints, nil, nil
 	}
 	raw, err := readRANSByteBlock(rr)
 	if err != nil {
 		return hints, nil, err
-	}
-	var oreFeatureSize []int
-	if bc != nil {
-		oreFeatureSize = bc.oreFeatureSize
 	}
 	records := unmarshalOreParamRecords(raw, oreFeatureSize)
 	hints = renderOreParamRecords(records, sectionCount)

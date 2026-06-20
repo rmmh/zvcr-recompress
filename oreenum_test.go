@@ -10,59 +10,20 @@ import (
 	"testing"
 )
 
-// canonicalShape returns a canonical bitset representation of a voxel set,
-// translation-normalized to have its bounding box minimum at the origin.
-// Format: [w, h, d] followed by ceil(w*h*d/8) bitmap bytes, bit index =
-// x + z*w + y*w*d (x-fastest, then z, then y).
-func canonicalShape(voxels [][3]int) []byte {
-	if len(voxels) == 0 {
-		return nil
-	}
-	minX, minY, minZ := voxels[0][0], voxels[0][1], voxels[0][2]
-	maxX, maxY, maxZ := minX, minY, minZ
-	for _, v := range voxels[1:] {
-		if v[0] < minX {
-			minX = v[0]
-		}
-		if v[0] > maxX {
-			maxX = v[0]
-		}
-		if v[1] < minY {
-			minY = v[1]
-		}
-		if v[1] > maxY {
-			maxY = v[1]
-		}
-		if v[2] < minZ {
-			minZ = v[2]
-		}
-		if v[2] > maxZ {
-			maxZ = v[2]
-		}
-	}
-	w := maxX - minX + 1
-	h := maxY - minY + 1
-	d := maxZ - minZ + 1
-	nbits := w * h * d
-	nbytes := (nbits + 7) / 8
-	out := make([]byte, 3+nbytes)
-	out[0] = byte(w)
-	out[1] = byte(h)
-	out[2] = byte(d)
-	for _, v := range voxels {
-		x := v[0] - minX
-		y := v[1] - minY
-		z := v[2] - minZ
-		idx := x + z*w + y*w*d
-		out[3+idx/8] |= 1 << (idx % 8)
-	}
-	return out
-}
+// canonicalShape lives in orecat.go (shared with the catalog matcher).
 
 // TestOreShapeDatabase enumerates all distinct shapes for ore sizes 1-10,
 // sampling until every shape has been seen at least 10 times.
 // Output per size: one file "shapes_SIZE.txt" with lines "hexbitset count".
+//
+// This is a slow (hundreds of millions of samples) catalog *regenerator*, not a
+// correctness check, and it writes shapes_*.txt into the working dir. It is opt-in
+// only: run with ORE_ENUM=1 go test -run TestOreShapeDatabase. Plain `go test`
+// skips it so it never clobbers the committed catalogs or stalls the suite.
 func TestOreShapeDatabase(t *testing.T) {
+	if os.Getenv("ORE_ENUM") == "" {
+		t.Skip("set ORE_ENUM=1 to regenerate the ore shape catalogs (slow)")
+	}
 	for size := 1; size <= 10; size++ {
 		shapes := map[string]*int{} // hex -> count
 		rng := rand.New(rand.NewPCG(uint64(size)*31, 17))

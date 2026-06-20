@@ -511,6 +511,7 @@ type ZVRegion struct {
 	PaletteTable    []PaletteEntry
 	OreHints        [1024][][]uint16 // version >= 10, [segment][section][y*256+z*16+x], 0 = no hint
 	OreHintParams   []oreParamRecord
+	OreCatParams    []oreCatRecord
 	Segments        [1024]Segment
 
 	// paletteIndex maps a palette's raw little-endian bytes to its index in
@@ -807,18 +808,21 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		originalPaletteTable := zr.PaletteTable
 		originalOreHints := zr.OreHints
 		originalOreHintParams := zr.OreHintParams
+		originalOreCatParams := zr.OreCatParams
 		zr.PaletteTable = nil
 		zr.paletteIndex = nil // rebuilt fresh for the encode palette table
 		if supportOreHints {
-			zr.OreHints, zr.OreHintParams = buildOreHints(zr, &allOriginalBlocks, sectionCount)
+			zr.OreHints, zr.OreHintParams, zr.OreCatParams = buildOreHints(zr, &allOriginalBlocks, sectionCount)
 		} else {
 			zr.OreHints = [1024][][]uint16{}
 			zr.OreHintParams = nil
+			zr.OreCatParams = nil
 		}
 		defer func() {
 			zr.PaletteTable = originalPaletteTable
 			zr.OreHints = originalOreHints
 			zr.OreHintParams = originalOreHintParams
+			zr.OreCatParams = originalOreCatParams
 			zr.paletteIndex = nil
 		}()
 
@@ -897,7 +901,7 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		}
 	}
 	if supportOreHints {
-		encodeOreHints(&buf, zr.OreHintParams)
+		encodeOreHints(&buf, zr.OreHintParams, zr.OreCatParams)
 	}
 
 	writeSnapshot := func(snap Snapshot) {

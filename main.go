@@ -73,6 +73,7 @@ func main() {
 	stripOresFlag := flag.Bool("strip-ores", false, "DESTRUCTIVE measurement: replace ore bodies with the block below them before encoding")
 	characterizeOresFlag := flag.Bool("characterize-ores", false, "print ore shape statistics and exit")
 	oreSizeFlag := flag.String("oresize", "", "constrain parametric ore recovery to bodies in this size range, e.g. 60-, -80, 30-80, 64 (default: all)")
+	oreCatFlag := flag.Bool("orecat", false, "EXPERIMENT (regresses ratio; see orecat.go): extract small ore bodies (sizes 3-10) via the baked shape catalog side-channel")
 
 	flag.Parse()
 
@@ -84,6 +85,11 @@ func main() {
 		}
 		oreParamEnabled = true
 		oreSizeMin, oreSizeMax = lo, hi
+	}
+	oreCatEnabled = *oreCatFlag
+	if oreCatEnabled && oreParamEnabled {
+		fmt.Fprintln(os.Stderr, "Error: -orecat and -oresize are mutually exclusive")
+		os.Exit(1)
 	}
 
 	if *characterizeOresFlag {

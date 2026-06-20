@@ -164,6 +164,32 @@ Measurement-first pass on the parameter packing and on *why* recovery is slow.
   says size-64 can't reach 0.95; batch/short-circuit the canonicalization render;
   explore `-oresize 33-33` (dirt/gravel/clay only — better keep-rate than size-64).
 
+### Catalog matching + extraction (`-orecat`, 2026-06-19) — DEAD END, kept opt-in
+
+Replaced the slow parametric fit with fast hash-bitset matching against the baked
+shape catalogs (`shapes/shapes_3..10.txt`, embedded in `orecat.go`): each
+6-connected ore component's canonical bitset is looked up in its size's catalog;
+hits become (atom, delta-coded bbox offset, ANS-coded shape index, grouped per ore
+kind). Lossless (`-verify` clean), fast (no PCA/Jaccard), but **regresses the
+ratio**: `-percent 2` baseline **0.4565 → 0.4636 (+1.5%)**.
+
+- Side-channel measured ~5.0 B/body, ~1.18 B/voxel over 473K bodies / 2.0M voxels;
+  avg body is only **4.22 voxels**. The shape-index ANS is cheap; the per-body
+  **position** is the cost.
+- **Skip-coding** (omit matched voxels from the anvil stream entirely —
+  `anvilModel.skipExpected`, vs the match-bit `expected` overlay) gave **0.4636,
+  identical** → the per-voxel match-bits were already near-free; the entire
+  regression is the position side-channel.
+- Min-size gate sweep is **monotonic** (0→0.4636, 8→0.4622, 9→0.4592,
+  10→0.4565=baseline): no size class is profitable; best is to extract nothing.
+- Reconciles with `TestOreBodyInlineBitCost` (83 bits/voxel for small bodies *in
+  pure rock*): that synthetic isolated measurement over-estimates real inline cost
+  — in real data ore clusters keep the rank coder's context warm, so scattered
+  specks are already cheap. Classic CLAUDE.md synthetic-benchmark trap.
+- **Takeaway:** a per-body-position side-channel can't beat the rank coder for small
+  scattered ores. Future work must avoid storing positions (predict ore presence
+  in-place, code only shape) or target the uncatalogued large blobs (33/64).
+
 ## Ratio ideas (prioritized by measured, *zstd-resistant* headroom)
 
 - [x] **Model the palette table — DONE (order-0 rANS, 0.5128 -> 0.5087).** `palcode.go`

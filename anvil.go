@@ -139,6 +139,14 @@ type anvilModel struct {
 	// through to the normal rank coder.
 	expectedCtx [anvilExpectedCtxCount]bitChance
 
+	// skipExpected switches the expected-symbol path from match-bit coding to pure
+	// skip-coding: when an overlay predicts a value (expected != 0) the voxel is
+	// omitted from the stream entirely (no bit), because the catalog overlay
+	// guarantees the true block equals the prediction. Decoder fills it from the
+	// overlay. Only safe with the exact catalog overlay (-orecat), never with the
+	// approximate parametric overlay.
+	skipExpected bool
+
 	// touched lists every context that has had a symbol inserted in the current
 	// region (recorded once, when its list goes from empty to non-empty). reset()
 	// walks it to clear only the contexts a region actually used, instead of
@@ -160,8 +168,9 @@ func anvilLenBucket(n int) int {
 
 func newAnvilModel() *anvilModel {
 	m := &anvilModel{
-		gRankNz: newNzCoder(),
-		litNz:   newNzCoder(),
+		gRankNz:      newNzCoder(),
+		litNz:        newNzCoder(),
+		skipExpected: oreCatEnabled,
 	}
 	m.zeroCtx = make([]bitChance, anvilCtxCount)
 	for i := range m.zeroCtx {
@@ -698,6 +707,11 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 func (m *anvilModel) codeVoxelEncExpected(e *anvilEnc, w, d, n, d2, expected, sym, localSym uint16) {
 	ctx := anvilCtx(w, d, n, d2)
 	if expected != 0 {
+		if m.skipExpected {
+			// Catalog overlay guarantees sym == expected; code nothing.
+			m.observeExpectedSymbol(ctx, sym)
+			return
+		}
 		ectx := anvilExpectedCtx(w, d, n, d2, expected)
 		if sym == expected {
 			e.bit(&m.expectedCtx[ectx], 0, zeroLimit, zeroDelta)
@@ -935,6 +949,10 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []ui
 func (m *anvilModel) codeVoxelDecExpected(d *anvilDec, w, dd, n, d2, expected uint16, palette []uint16) (uint16, error) {
 	ctx := anvilCtx(w, dd, n, d2)
 	if expected != 0 {
+		if m.skipExpected {
+			m.observeExpectedSymbol(ctx, expected)
+			return expected, nil
+		}
 		ectx := anvilExpectedCtx(w, dd, n, d2, expected)
 		if d.bit(&m.expectedCtx[ectx], zeroLimit, zeroDelta) == 0 {
 			m.observeExpectedSymbol(ctx, expected)
