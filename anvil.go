@@ -128,6 +128,7 @@ type anvilModel struct {
 	// zeroMix the per-length-regime learned weight vectors. All small and reset
 	// fully each region.
 	zeroCtxB   []bitChance
+	zeroCtxY   []bitChance // world-Y strata estimator (rank-0 match by height)
 	zeroGlobal bitChance
 	zeroMix    [zeroMixSets]zeroMixer
 
@@ -182,6 +183,10 @@ func newAnvilModel() *anvilModel {
 	for i := range m.zeroCtxB {
 		m.zeroCtxB[i] = newBitChance()
 	}
+	m.zeroCtxY = make([]bitChance, zeroYBuckets)
+	for i := range m.zeroCtxY {
+		m.zeroCtxY[i] = newBitChance()
+	}
 	m.zeroGlobal = newBitChance()
 	for i := range m.zeroMix {
 		m.zeroMix[i] = newZeroMixer()
@@ -228,6 +233,9 @@ func (m *anvilModel) reset() {
 
 	for i := range m.zeroCtxB {
 		m.zeroCtxB[i] = newBitChance()
+	}
+	for i := range m.zeroCtxY {
+		m.zeroCtxY[i] = newBitChance()
 	}
 	m.zeroGlobal = newBitChance()
 	for i := range m.zeroMix {
@@ -367,16 +375,20 @@ func init() {
 	}
 }
 
-const zeroMixModels = 3 // fine ctx, coarse (agr x len) ctx, global
-const zeroMixSets = 16  // weight vectors selected by list-length regime
-const mixLR = 6         // mixer learning rate
+const zeroMixModels = 4 // fine ctx, coarse (agr x len) ctx, global, world-Y strata
+const zeroMixSets = 16   // weight vectors selected by list-length regime
+const mixLR = 6          // mixer learning rate
+const zeroYBuckets = 512 // world-Y strata estimator size (ry clamped)
 
 type zeroMixer struct{ w [zeroMixModels]int32 }
 
 func newZeroMixer() zeroMixer {
 	// Init so the initial mix ≈ average of the component logits.
-	return zeroMixer{w: [zeroMixModels]int32{65536 / zeroMixModels,
-		65536 / zeroMixModels, 65536 / zeroMixModels}}
+	var z zeroMixer
+	for i := range z.w {
+		z.w[i] = 65536 / zeroMixModels
+	}
+	return z
 }
 
 // zeroPred carries the per-voxel rank-0 mix so the caller can code the bit and
@@ -388,21 +400,32 @@ type zeroPred struct {
 	mixSel int
 	ctx    uint32
 	bIdx   int
+	yIdx   int
 }
 
-func (m *anvilModel) predictZero(ctx uint32, agr, nSyms int) zeroPred {
+func (m *anvilModel) predictZero(ctx uint32, agr, nSyms, ry int) zeroPred {
 	bIdx := agr*anvilLenBuckets + anvilLenBucket(nSyms)
+	yIdx := ry
+	if yIdx < 0 {
+		yIdx = 0
+	} else if yIdx >= zeroYBuckets {
+		yIdx = zeroYBuckets - 1
+	}
 	st := [zeroMixModels]int32{
 		stretchTab[ANS_M-m.zeroCtx[ctx].p],
 		stretchTab[ANS_M-m.zeroCtxB[bIdx].p],
 		stretchTab[ANS_M-m.zeroGlobal.p],
+		stretchTab[ANS_M-m.zeroCtxY[yIdx].p],
 	}
 	mixSel := nSyms
 	if mixSel >= zeroMixSets {
 		mixSel = zeroMixSets - 1
 	}
 	w := &m.zeroMix[mixSel].w
-	dot := w[0]*st[0] + w[1]*st[1] + w[2]*st[2]
+	var dot int32
+	for i := 0; i < zeroMixModels; i++ {
+		dot += w[i] * st[i]
+	}
 	pr1 := squash(dot >> 16)
 	f0 := uint32(ANS_M - pr1)
 	if f0 < 1 {
@@ -410,18 +433,19 @@ func (m *anvilModel) predictZero(ctx uint32, agr, nSyms int) zeroPred {
 	} else if f0 > ANS_M-1 {
 		f0 = ANS_M - 1
 	}
-	return zeroPred{f0: f0, pr1: pr1, st: st, mixSel: mixSel, ctx: ctx, bIdx: bIdx}
+	return zeroPred{f0: f0, pr1: pr1, st: st, mixSel: mixSel, ctx: ctx, bIdx: bIdx, yIdx: yIdx}
 }
 
 func (m *anvilModel) updateZero(zp zeroPred, bit uint32) {
 	m.zeroCtx[zp.ctx].update(bit, zeroLimit, zeroDelta)
 	m.zeroCtxB[zp.bIdx].update(bit, zeroLimit, zeroDelta)
 	m.zeroGlobal.update(bit, zeroLimit, zeroDelta)
+	m.zeroCtxY[zp.yIdx].update(bit, zeroLimit, zeroDelta)
 	err := ((int32(bit) << 12) - zp.pr1) * mixLR
 	w := &m.zeroMix[zp.mixSel].w
-	w[0] += (zp.st[0]*err + 0x8000) >> 16
-	w[1] += (zp.st[1]*err + 0x8000) >> 16
-	w[2] += (zp.st[2]*err + 0x8000) >> 16
+	for i := 0; i < zeroMixModels; i++ {
+		w[i] += (zp.st[i]*err + 0x8000) >> 16
+	}
 }
 
 // --- bit-level encode (forward record) / decode helpers ---
@@ -599,7 +623,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym])
+						ry, sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+1]
@@ -608,7 +632,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym])
+						ry, sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+2]
@@ -617,7 +641,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym])
+						ry, sym, predValToLocal[sym])
 
 					idx++
 					sym = blocks[sectionBase+x+3]
@@ -626,7 +650,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						sym, predValToLocal[sym])
+						ry, sym, predValToLocal[sym])
 				}
 				continue
 			}
@@ -649,7 +673,7 @@ func EncodeSection3DAnvil(blocks []uint16, zr *ZVRegion, cx, cz, secIdx int, rec
 					d2 = reconstructedRegion[idx-524288]
 				}
 				sym := blocks[sectionBase+x]
-				model.codeVoxelEnc(e, w, d, n, d2, sym, predValToLocal[sym])
+				model.codeVoxelEnc(e, w, d, n, d2, ry, sym, predValToLocal[sym])
 			}
 		}
 	}
@@ -705,7 +729,7 @@ func (m *anvilModel) prefetchCtx(w, d, n, d2 uint16) {
 
 // codeVoxelEnc codes one voxel's symbol and evolves the model. localSym is the
 // symbol's index in the current section palette (for the region-first literal).
-func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16) {
+func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry int, sym, localSym uint16) {
 	ctx := anvilCtx(w, d, n, d2)
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
@@ -714,7 +738,7 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2, sym, localSym uint16
 	// sentinel is the final remaining rank and means escape.
 	if nSyms > 0 {
 		agr := anvilAgr(w, d, n)
-		zp := m.predictZero(ctx, agr, nSyms)
+		zp := m.predictZero(ctx, agr, nSyms, ry)
 		if m.ctxSym0[ctx] == sym {
 			e.bitP(zp.f0, 0)
 			m.updateZero(zp, 0)
@@ -858,7 +882,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette)
+						ry, palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -871,7 +895,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette)
+						ry, palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -884,7 +908,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette)
+						ry, palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -897,7 +921,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 						reconstructedRegion[idx-262144],
 						reconstructedRegion[idx-512],
 						reconstructedRegion[idx-524288],
-						palette)
+						ry, palette)
 					if derr != nil {
 						return nil, derr
 					}
@@ -924,7 +948,7 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 				if ry > 1 {
 					d2 = reconstructedRegion[idx-524288]
 				}
-				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, palette)
+				sym, derr := model.codeVoxelDec(d, w, dn, nn, d2, ry, palette)
 				if derr != nil {
 					return nil, derr
 				}
@@ -936,14 +960,14 @@ func DecodeSection3DAnvil(snap Snapshot, palette []uint16, cx, cz, secIdx int, r
 	return res, nil
 }
 
-func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, palette []uint16) (uint16, error) {
+func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry int, palette []uint16) (uint16, error) {
 	ctx := anvilCtx(w, dd, n, d2)
 	syms := m.ctxSyms[ctx]
 	nSyms := len(syms)
 
 	if nSyms > 0 {
 		agr := anvilAgr(w, dd, n)
-		zp := m.predictZero(ctx, agr, nSyms)
+		zp := m.predictZero(ctx, agr, nSyms, ry)
 		if d.bitP(zp.f0) == 0 {
 			m.updateZero(zp, 0)
 			sym := m.ctxSym0[ctx]
