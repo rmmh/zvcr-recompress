@@ -791,30 +791,30 @@ func EncodeZVRegion(zr *ZVRegion) ([]byte, error) {
 		var emptyAirSnap *Snapshot
 
 		for segmentIndex := range 1024 {
+			if zr.Segments[segmentIndex].HasSegment != 0 {
+				allDeltaSections[segmentIndex] = make([][]Snapshot, sectionCount)
+			}
+		}
+		forEachAnvilSection(sectionCount, func(segmentIndex, sectionIdx int) {
 			seg := zr.Segments[segmentIndex]
 			if seg.HasSegment == 0 {
-				continue
+				return
 			}
 			cx := segmentIndex / 32
 			cz := segmentIndex % 32
-			originalChunk := allOriginalBlocks[segmentIndex]
-			deltaSections := make([][]Snapshot, sectionCount)
-			for sectionIdx := 0; sectionIdx < sectionCount; sectionIdx++ {
-				origSec := originalChunk[sectionIdx]
-				var snap Snapshot
-				if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, cx, cz, sectionIdx) {
-					if emptyAirSnap == nil {
-						s := EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
-						emptyAirSnap = &s
-					}
-					snap = *emptyAirSnap
-				} else {
-					snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+			origSec := allOriginalBlocks[segmentIndex][sectionIdx]
+			var snap Snapshot
+			if isAirSection(origSec) && causalNeighborsAir(reconstructedRegion, cx, cz, sectionIdx) {
+				if emptyAirSnap == nil {
+					s := EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
+					emptyAirSnap = &s
 				}
-				deltaSections[sectionIdx] = []Snapshot{snap}
+				snap = *emptyAirSnap
+			} else {
+				snap = EncodeSection3DAnvil(origSec, zr, cx, cz, sectionIdx, reconstructedRegion, &predSeen, &predCounts, &predValToLocal, anvilMdl)
 			}
-			allDeltaSections[segmentIndex] = deltaSections
-		}
+			allDeltaSections[segmentIndex][sectionIdx] = []Snapshot{snap}
+		})
 	}
 
 	if supportDynamicVersioning {
@@ -1082,62 +1082,69 @@ func UnpackZVRegionBlocks(zr *ZVRegion) ([1024][][]uint16, error) {
 		var emptyAirPalIdx uint32
 		haveEmptyAir := false
 
-		for segmentIdx := range 1024 {
+		var decErr error
+		forEachAnvilSection(sectionCount, func(segmentIdx, secIdx int) {
+			if decErr != nil {
+				return
+			}
 			seg := zr.Segments[segmentIdx]
 			if seg.HasSegment == 0 {
-				continue
+				return
 			}
 			cx := segmentIdx / 32
 			cz := segmentIdx % 32
-			for secIdx := 0; secIdx < sectionCount; secIdx++ {
-				if secIdx >= len(seg.BlockSections) || len(seg.BlockSections[secIdx]) == 0 {
-					continue
-				}
-				snap := seg.BlockSections[secIdx][0]
+			if secIdx >= len(seg.BlockSections) || len(seg.BlockSections[secIdx]) == 0 {
+				return
+			}
+			snap := seg.BlockSections[secIdx][0]
 
-				if snap.DataType == 10 && haveEmptyAir && snap.PaletteIndex == emptyAirPalIdx &&
-					uint64SliceEqual(snap.PackedData, emptyAirPacked) &&
-					causalNeighborsAir(reconstructedRegion, cx, cz, secIdx) {
-					allBlocks[segmentIdx][secIdx] = make([]uint16, 4096)
-					continue
-				}
+			if snap.DataType == 10 && haveEmptyAir && snap.PaletteIndex == emptyAirPalIdx &&
+				uint64SliceEqual(snap.PackedData, emptyAirPacked) &&
+				causalNeighborsAir(reconstructedRegion, cx, cz, secIdx) {
+				allBlocks[segmentIdx][secIdx] = make([]uint16, 4096)
+				return
+			}
 
-				var unpacked []uint16
-				var err error
-				if snap.DataType == 11 {
-					unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, anvilMdl)
-				} else if snap.DataType == 10 {
-					palette := paletteAtoms(zr.PaletteTable[snap.PaletteIndex])
-					val := uint16(0)
-					if len(palette) > 0 {
-						val = palette[0]
-					}
-					unpacked = fillU16(4096, val)
-					for y := range 16 {
-						ry := secIdx*16 + y
-						for z := range 16 {
-							rz := cz*16 + z
-							base := ry*262144 + rz*512 + cx*16
-							for x := range 16 {
-								reconstructedRegion[base+x] = val
-							}
+			var unpacked []uint16
+			var err error
+			if snap.DataType == 11 {
+				unpacked, err = DecodeSection3DAnvil(snap, paletteAtoms(zr.PaletteTable[snap.PaletteIndex]), cx, cz, secIdx, reconstructedRegion, anvilMdl)
+			} else if snap.DataType == 10 {
+				palette := paletteAtoms(zr.PaletteTable[snap.PaletteIndex])
+				val := uint16(0)
+				if len(palette) > 0 {
+					val = palette[0]
+				}
+				unpacked = fillU16(4096, val)
+				for y := range 16 {
+					ry := secIdx*16 + y
+					for z := range 16 {
+						rz := cz*16 + z
+						base := ry*262144 + rz*512 + cx*16
+						for x := range 16 {
+							reconstructedRegion[base+x] = val
 						}
 					}
-				} else {
-					return allBlocks, fmt.Errorf("unknown DataType %d in version-9 section", snap.DataType)
 				}
-				if err != nil {
-					return allBlocks, err
-				}
-				allBlocks[segmentIdx][secIdx] = unpacked
-
-				if snap.DataType == 10 && !haveEmptyAir && allZeroU16(unpacked) &&
-					causalNeighborsAir(reconstructedRegion, cx, cz, secIdx) {
-					emptyAirPacked = snap.PackedData
-					emptyAirPalIdx = snap.PaletteIndex
-					haveEmptyAir = true
-				}
+			} else {
+				decErr = fmt.Errorf("unknown DataType %d in version-9 section", snap.DataType)
+				return
 			}
+			if err != nil {
+				decErr = err
+				return
+			}
+			allBlocks[segmentIdx][secIdx] = unpacked
+
+			if snap.DataType == 10 && !haveEmptyAir && allZeroU16(unpacked) &&
+				causalNeighborsAir(reconstructedRegion, cx, cz, secIdx) {
+				emptyAirPacked = snap.PackedData
+				emptyAirPalIdx = snap.PaletteIndex
+				haveEmptyAir = true
+			}
+		})
+		if decErr != nil {
+			return allBlocks, decErr
 		}
 		return allBlocks, nil
 	}

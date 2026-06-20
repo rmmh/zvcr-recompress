@@ -535,6 +535,34 @@ richer context. Roughly in expected-value order:
       stream. (Lossy hidden-block removal — replacing fully-occluded blocks with their most
       frequent neighbor — is also their big lever but is **out of scope for lossless
       transcode**; noted only for completeness.)
+- [x] **(AN-order) Visitation order: 2x2 super-tile Z-order, height-band interleaved —
+      DONE (0.4565 -> 0.4552 at -percent 2, -verify clean).** The block context is read
+      from the fully-reconstructed region, so *which* (context, symbol) pairs get coded and
+      their spatial neighbours are identical for any causal order — the only free variable
+      is the order the shared adaptive model is updated in. Measured a battery of causal
+      orders (entropy proxy: sum of -log2(coded-bit prob), tracks rANS size closely):
+      - In-chunk micro-order is already near-optimal: x innermost (horizontal coherence) is
+        essential. Making y innermost ("colmajor") is catastrophic (+7.6%) — Minecraft
+        terrain is horizontally coherent, so the west (x-1) neighbour is the strongest
+        predictor and consecutive coded voxels should be x-neighbours.
+      - Full 3D Morton within a section *hurts* (+0.49%): it shreds the contiguous x-runs.
+        "Maximal space-filling locality" is the wrong objective; axis-aligned x-coherence
+        beats it.
+      - The win is purely coarse-scale. Tiling the XZ plane into TxT blocks, visiting blocks
+        in 2D Morton (Z-order), sweeping each block's full height (x innermost): a clean
+        valley with the floor at **T=32** (2x2 chunks): T=8 +0.69%, T=16 (chunk Z-order)
+        -0.10%, **T=32 -0.39%**, T=64 +0.03%, T=128 +0.59%, T=512 (= global raster) +1.21%.
+        T=32 is the largest tile that still fits the model's working set: enough warm-context
+        reuse, but Z-order keeps successive super-tiles adjacent so cross-tile jumps stay cheap.
+      - The ideal T=32 interleaves voxels from the 4 chunks within each layer, which would
+        break per-section bitstreams + the air/constant shortcuts (would regress real ratio).
+        The storage-compatible approximation **tile32 section-band** — 2x2 super-tiles in
+        Z-order, section band s of all 4 chunks before band s+1, each 16^3 section coded as a
+        contiguous unit — captures -0.363% of the -0.386% ideal. The win is the *band
+        interleave*, not chunk reordering (chunk Z-order alone is only -0.10%).
+      - Implemented as `forEachAnvilSection` (anvil.go), called identically by encoder and
+        decoder. NOT a usable order: Hilbert (better locality) reverses direction, so it
+        violates causality.
 
 ## Speed ideas
 
