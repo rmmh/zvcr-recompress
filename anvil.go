@@ -127,8 +127,10 @@ type anvilModel struct {
 	// coarse (agr x len) estimator, a world-Y estimator, a global rate, and
 	// per-(agr x len) learned mixer weights; the fine per-context estimator
 	// (zeroCtx/oneCtx) is supplied at predict time. Small; reset fully each region.
-	zeroField mixField // rank-0 "match" bit
-	oneField  mixField // rank-1 bit (coded only when rank-0 missed)
+	zeroField  mixField // rank-0 "match" bit
+	oneField   mixField // rank-1 bit (coded only when rank-0 missed)
+	twoField   mixField // rank-2 bit
+	threeField mixField // rank-3 bit
 
 	// rankNz: non-zero rank coder, conditioned on neighbor agreement (3) x a
 	// coarse bucket of the context-list length (anvilLenBuckets). The rank
@@ -179,6 +181,8 @@ func newAnvilModel() *anvilModel {
 	}
 	m.zeroField = newMixField()
 	m.oneField = newMixField()
+	m.twoField = newMixField()
+	m.threeField = newMixField()
 	for i := range m.rankNz {
 		m.rankNz[i] = newNzCoder()
 	}
@@ -221,6 +225,8 @@ func (m *anvilModel) reset() {
 
 	m.zeroField.reset()
 	m.oneField.reset()
+	m.twoField.reset()
+	m.threeField.reset()
 }
 
 // sharedAnvilModel is reused across all regions. The 352 MB context store is
@@ -788,20 +794,26 @@ func (m *anvilModel) codeVoxelEnc(e *anvilEnc, w, d, n, d2 uint16, ry int, sym, 
 			op.update(1)
 		}
 		if nSyms > 2 {
+			tp := m.twoField.predict(&m.twoCtx[ctx], bIdx, yIdx, mixSel)
 			if syms[2] == sym {
-				e.bit(&m.twoCtx[ctx], 0, zeroLimit, zeroDelta)
+				e.bitP(tp.f0, 0)
+				tp.update(0)
 				m.bumpCtx(ctx, 2)
 				return
 			}
-			e.bit(&m.twoCtx[ctx], 1, zeroLimit, zeroDelta)
+			e.bitP(tp.f0, 1)
+			tp.update(1)
 		}
 		if nSyms > 3 {
+			hp := m.threeField.predict(&m.threeCtx[ctx], bIdx, yIdx, mixSel)
 			if syms[3] == sym {
-				e.bit(&m.threeCtx[ctx], 0, zeroLimit, zeroDelta)
+				e.bitP(hp.f0, 0)
+				hp.update(0)
 				m.bumpCtx(ctx, 3)
 				return
 			}
-			e.bit(&m.threeCtx[ctx], 1, zeroLimit, zeroDelta)
+			e.bitP(hp.f0, 1)
+			hp.update(1)
 		}
 		r := -1
 		for j := 4; j < nSyms; j++ {
@@ -1018,15 +1030,25 @@ func (m *anvilModel) codeVoxelDec(d *anvilDec, w, dd, n, d2 uint16, ry int, pale
 			}
 			op.update(1)
 		}
-		if nSyms > 2 && d.bit(&m.twoCtx[ctx], zeroLimit, zeroDelta) == 0 {
-			sym := syms[2]
-			m.bumpCtx(ctx, 2)
-			return sym, nil
+		if nSyms > 2 {
+			tp := m.twoField.predict(&m.twoCtx[ctx], bIdx, yIdx, mixSel)
+			if d.bitP(tp.f0) == 0 {
+				tp.update(0)
+				sym := syms[2]
+				m.bumpCtx(ctx, 2)
+				return sym, nil
+			}
+			tp.update(1)
 		}
-		if nSyms > 3 && d.bit(&m.threeCtx[ctx], zeroLimit, zeroDelta) == 0 {
-			sym := syms[3]
-			m.bumpCtx(ctx, 3)
-			return sym, nil
+		if nSyms > 3 {
+			hp := m.threeField.predict(&m.threeCtx[ctx], bIdx, yIdx, mixSel)
+			if d.bitP(hp.f0) == 0 {
+				hp.update(0)
+				sym := syms[3]
+				m.bumpCtx(ctx, 3)
+				return sym, nil
+			}
+			hp.update(1)
 		}
 		q := d.decodeInt(m.rankNz[agr*anvilLenBuckets+anvilLenBucket(nSyms)])
 		escapeRank := 0
