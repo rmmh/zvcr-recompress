@@ -1,11 +1,19 @@
 # TODO
 
-Ratio is at **0.4551** (geometric mean, `-percent 5`), now produced by the
-**AnvilPacker-style rank codec (`anvil.go`), the default** as of the "anvil:
-... now the default" commit (-legacy-pred selects the old path). It replaced the
-match-coder pipeline that the M1/M3/M4/M6 wins below tuned to 0.4903. Next anvil
-work is in "Next steps for anvil" under the AnvilPacker section. See `CLAUDE.md`
-for how to measure/verify.
+Ratio is at **0.4438** (geometric mean, `-percent 5`; 0.4453 at `-percent 2`),
+produced by the **AnvilPacker-style rank codec (`anvil.go`), the default**
+(-legacy-pred selects the old path). It replaced the match-coder pipeline that
+the M1/M3/M4/M6 wins below tuned to 0.4903. See `CLAUDE.md` for how to
+measure/verify.
+
+**2026-06-20 session (0.4551 -> 0.4438 at -percent 5):** tile32 section-band
+visitation order; the **AN7 logistic-mixing + SSE/APM stack** on the rank-0..3
+"match" bits (fine ctx + coarse agr×len + global + world-Y strata + neighbour
+match-cluster models, mixer gated by agr×len-regime, three chained APMs); and
+**adaptive order-1 palette atom coding** (`palcode.go` mode 2). Details in the
+AN7 entry under "Next steps for anvil" and the palette-table idea below. The
+mix/SSE design is now saturating (~0.02-0.1%/idea); the palette order-1 was the
+last big separable win (~0.56%).
 
 The match-coder history (legacy `3dpred.go`, `-legacy-pred`) is kept below for
 reference: M1 (persist counts across sections) 0.5047->0.5023, M4 (per-block
